@@ -7,7 +7,7 @@ package com.lateral.beast
  */
 object BeastInputRouter {
     interface Handler {
-        fun routeAppScroll(displayId: Int, x: Int, y: Int, amount: Float): Boolean
+        fun routeAppScroll(displayId: Int, x: Int, y: Int, amount: Float, horizontal: Float = 0f): Boolean
         fun routeAppPinch(displayId: Int, x: Int, y: Int, scale: Float): Boolean
         fun routeAppClick(displayId: Int, x: Int, y: Int, button: Int): Boolean
         fun routeAppPointer(
@@ -30,8 +30,8 @@ object BeastInputRouter {
         if (this.handler === handler) this.handler = null
     }
 
-    fun scroll(displayId: Int, x: Int, y: Int, amount: Float): Boolean =
-        handler?.routeAppScroll(displayId, x, y, amount) == true
+    fun scroll(displayId: Int, x: Int, y: Int, amount: Float, horizontal: Float = 0f): Boolean =
+        handler?.routeAppScroll(displayId, x, y, amount, horizontal) == true
 
     fun pinch(displayId: Int, x: Int, y: Int, scale: Float): Boolean =
         handler?.routeAppPinch(displayId, x, y, scale) == true

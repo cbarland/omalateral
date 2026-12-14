@@ -20,6 +20,8 @@ import androidx.activity.ComponentActivity
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import com.lateral.InputSettings
 import com.lateral.OmarchyTheme
@@ -35,6 +37,7 @@ import dev.omalauncher.ui.PromptRequest
 class OmaDesktop(
     private val activity: ComponentActivity,
     private val onLaunch: () -> Unit,
+    private val shellUiScale: Float,
     private val onOverlayChanged: (Boolean) -> Unit,
 ) : DesktopSession {
     private val runtime = (activity.application as RuntimeOwner).runtime
@@ -71,7 +74,10 @@ class OmaDesktop(
                     }
                 }
             }
+            val density = LocalDensity.current
+            val scale = shellUiScale.coerceIn(.85f, 1.5f)
             CompositionLocalProvider(
+                LocalDensity provides Density(density.density * scale, density.fontScale),
                 LocalDesktopWindowHost provides if (activity.display?.displayId == Display.DEFAULT_DISPLAY) null else windows::attach,
                 LocalDesktopKeyboardHost provides if (activity.display?.displayId == Display.DEFAULT_DISPLAY) null else ::openNativeEditor,
             ) {

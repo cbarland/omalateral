@@ -875,10 +875,19 @@ object PrivilegedService {
         }
     }
 
-    private fun taskSnapshotResponse(helper: IPrivilegedService): Pair<Boolean, List<TaskSnapshot>> {
+    data class RunningTaskInventory(val taskIds: Set<Int>, val displayIds: Set<Int>)
+    data class TaskPoll(val snapshots: List<TaskSnapshot>, val running: RunningTaskInventory?)
+
+    private fun taskSnapshotResponse(helper: IPrivilegedService): TaskPoll? {
             val encodedSnapshots = helper.taskSnapshots.orEmpty()
-            if (encodedSnapshots.any { it.startsWith("!error\t") }) return false to emptyList()
-            return true to encodedSnapshots.mapNotNull { encoded ->
+            if (encodedSnapshots.any { it.startsWith("!error\t") }) return null
+            val inventory = encodedSnapshots.singleOrNull { it.startsWith("!running-v1\t") }
+                ?.split('\t')?.takeIf { it.size == 3 }?.let {
+                    val ids = parseInventoryIds(it[1])
+                    val displays = parseInventoryIds(it[2])
+                    if (ids != null && displays != null) RunningTaskInventory(ids, displays) else null
+                }
+            val snapshots = encodedSnapshots.mapNotNull { encoded ->
                 val fields = encoded.split('\t')
                 if (fields.size < 15 || fields[0] != "v1") return@mapNotNull null
                 TaskSnapshot(
@@ -901,13 +910,16 @@ object PrivilegedService {
                     isAvailable = fields.getOrNull(15)?.toBooleanStrictOrNull() ?: true,
                 )
             }
+            return TaskPoll(snapshots, inventory)
     }
 
-    fun taskSnapshots(): List<TaskSnapshot> = call(emptyList()) { taskSnapshotResponse(it).second }
-    fun queryTaskSnapshots(callback: (List<TaskSnapshot>?) -> Unit) = query(null, callback) {
-        val (success, tasks) = taskSnapshotResponse(it)
-        tasks.takeIf { success }
+    private fun parseInventoryIds(value: String): Set<Int>? {
+        if (value.isEmpty()) return emptySet()
+        return value.split(',').map { it.toIntOrNull()?.takeIf { id -> id >= 0 } ?: return null }.toSet()
     }
+
+    fun taskSnapshots(): List<TaskSnapshot> = call(emptyList()) { taskSnapshotResponse(it)?.snapshots.orEmpty() }
+    fun queryTaskSnapshots(callback: (TaskPoll?) -> Unit) = query(null, callback, ::taskSnapshotResponse)
 
     fun rewriteRecentTaskOrder(taskIdsNewestFirst: IntArray, displayIds: IntArray, callback: (Boolean) -> Unit) {
         val tasks = taskIdsNewestFirst.copyOf()
@@ -917,6 +929,15 @@ object PrivilegedService {
     fun startRecentTaskOnDisplay(taskId: Int, displayId: Int): Boolean = call(false) { it.startRecentTaskOnDisplay(taskId, displayId) }
     fun restorePhoneTaskIfStillHome(taskId: Int): Boolean = call(false) { it.restorePhoneTaskIfStillHome(taskId) }
     fun restorePhoneTaskIfStillHomeAsync(taskId: Int) = onWorker { it.restorePhoneTaskIfStillHome(taskId) }
+    private val hostedKeyboardFocusSequence = java.util.concurrent.atomic.AtomicLong()
+
+    fun focusHostedTaskForKeyboard(taskId: Int, displayId: Int) {
+        val request = hostedKeyboardFocusSequence.incrementAndGet()
+        onWorker {
+            if (hostedKeyboardFocusSequence.get() == request) it.focusHostedTaskForKeyboard(taskId, displayId)
+        }
+    }
+
     fun focusPhoneTaskAsync(taskId: Int, callback: (Boolean) -> Unit) = query(false, callback) {
         it.startRecentTaskOnDisplay(taskId, android.view.Display.DEFAULT_DISPLAY)
     }
@@ -930,6 +951,8 @@ object PrivilegedService {
     }
     fun removeTask(taskId: Int): Boolean = call(false) { it.removeTask(taskId) }
     fun removeTaskAsync(taskId: Int, callback: (Boolean) -> Unit) = query(false, callback) { it.removeTask(taskId) }
+    fun removeHostedTaskAsync(taskId: Int, displayId: Int, callback: (Boolean) -> Unit) =
+        query(false, callback) { it.removeHostedTask(taskId, displayId) }
     fun releaseVirtualDisplay(displayId: Int, helperGeneration: Long = this.helperGeneration) {
         val expected = currentSession?.takeIf { it.generation == helperGeneration } ?: return
         worker.execute { invoke(expected, Unit) { it.releaseVirtualDisplay(displayId) } }
@@ -942,8 +965,17 @@ object PrivilegedService {
         callback: (Boolean) -> Unit) = query(false, callback) { it.setUserPreferredDisplayMode(displayId, width, height, refreshRate) }
     fun setBeastMediaRoutingEnabled(enabled: Boolean) = onWorker { it.setBeastMediaRoutingEnabled(enabled) }
     fun setVirtualDisplaySurface(displayId: Int, surface: Surface) = onWorker { it.setVirtualDisplaySurface(displayId, surface) }
-    fun scrollOnDisplay(displayId: Int, x: Int, y: Int, vScroll: Float) = onWorker { it.injectScroll(displayId, x, y, vScroll) }
-    fun scrollOnDisplayImmediate(displayId: Int, x: Int, y: Int, vScroll: Float) { call(Unit) { it.injectScroll(displayId, x, y, vScroll) } }
+    fun scrollOnDisplay(displayId: Int, x: Int, y: Int, vScroll: Float, hScroll: Float = 0f) =
+        onWorker { it.sendScroll(displayId, x, y, vScroll, hScroll) }
+
+    fun scrollOnDisplayImmediate(displayId: Int, x: Int, y: Int, vScroll: Float, hScroll: Float = 0f) {
+        call(Unit) { it.sendScroll(displayId, x, y, vScroll, hScroll) }
+    }
+
+    private fun IPrivilegedService.sendScroll(displayId: Int, x: Int, y: Int, vScroll: Float, hScroll: Float) {
+        if (hScroll == 0f) injectScroll(displayId, x, y, vScroll)
+        else injectScrollAxes(displayId, x, y, vScroll, hScroll)
+    }
 
     fun pinchOnDisplay(displayId: Int, centerX: Int, centerY: Int, fromSpan: Int, toSpan: Int, durationMs: Int) {
         val expected = currentSession ?: return

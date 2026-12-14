@@ -35,6 +35,8 @@ data class BeastTask(
     var beastRequestUntil: Long = 0L,
     /** Trusted display assigned to a provisional launcher request before task-id binding. */
     var pendingDisplayId: Int? = null,
+    /** Display originally allocated to this explicit desktop launch. Not persisted. */
+    var initialDesktopDisplayId: Int? = null,
     var workspace: Int = 1,
     var floating: Boolean = false,
     var pinned: Boolean = false,
@@ -63,6 +65,8 @@ object WorkspaceState {
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
     private val mutableTasks = mutableListOf<BeastTask>()
     private val missingCounts = mutableMapOf<Int, Int>()
+    private val emptyLaunchCounts = mutableMapOf<Long, Int>()
+    private val withdrawnLaunchTasks = mutableSetOf<Int>()
     private var interactionSequence = 0L
     private var displayModeRestoreTaskId: Long? = null
     private var displayModeRestoreExpiresAt = 0L
@@ -306,9 +310,12 @@ object WorkspaceState {
         snapshots: List<PrivilegedService.TaskSnapshot>,
         initialImportMinimized: Boolean,
         initial: Boolean,
+        running: PrivilegedService.RunningTaskInventory? = null,
     ) {
         val incomingIds = snapshots.mapTo(hashSetOf()) { it.taskId }
         var changed = false
+        if (running == null) emptyLaunchCounts.clear()
+        withdrawnLaunchTasks.removeAll { it !in incomingIds || it in running?.taskIds.orEmpty() }
 
         snapshots.forEach { snapshot ->
             missingCounts.remove(snapshot.taskId)
@@ -343,7 +350,7 @@ object WorkspaceState {
                         shortLabel = shortLabel(fallbackLabel),
                         androidTaskId = snapshot.taskId,
                         instanceTitle = snapshot.title,
-                        mode = saved?.mode ?: PresentationMode.PHONE,
+                        mode = saved?.mode ?: rememberedWidth(snapshot.packageName, PresentationMode.PHONE),
                         fullscreenReturnMode = saved?.fullscreenReturnMode,
                         placement = placement,
                         lastInteractionSequence = nextInteractionSequence(),
@@ -385,7 +392,8 @@ object WorkspaceState {
                 if (focusedTaskId == task.id) focusedTaskId = null
                 changed = true
             } else if (snapshot.displayId != android.view.Display.DEFAULT_DISPLAY &&
-                snapshot.displayId >= 0 && task.placement == TaskPlacement.PHONE
+                snapshot.displayId >= 0 && task.placement == TaskPlacement.PHONE &&
+                snapshot.taskId !in withdrawnLaunchTasks
             ) {
                 task.placement = TaskPlacement.BEAST_VISIBLE
                 changed = true
@@ -405,6 +413,36 @@ object WorkspaceState {
                 }
             }
 
+        if (running != null) {
+            // An abandoned explicit launch is not a closed Android task. Only retire
+            // its empty desktop shell; an Overview entry can still be opened manually.
+            val now = SystemClock.uptimeMillis()
+            val live = snapshots.filter { it.taskId in running.taskIds && it.isVisible && it.displayId > 0 }
+            val retired = mutableTasks.filter { task ->
+                val vacant = shouldWithdrawEmptyLaunch(task, running, live, now)
+                if (!vacant) {
+                    emptyLaunchCounts.remove(task.id)
+                    false
+                } else {
+                    val count = (emptyLaunchCounts[task.id] ?: 0) + 1
+                    emptyLaunchCounts[task.id] = count
+                    count >= MISSING_GRACE_POLLS
+                }
+            }
+            retired.forEach { task ->
+                emptyLaunchCounts.remove(task.id)
+                if (focusedTaskId == task.id) focusedTaskId = null
+                val androidId = task.androidTaskId
+                if (androidId == null) mutableTasks.remove(task) else {
+                    withdrawnLaunchTasks += androidId
+                    task.placement = TaskPlacement.PHONE
+                    task.initialDesktopDisplayId = null
+                }
+                changed = true
+            }
+            val trackedIds = mutableTasks.mapTo(hashSetOf()) { it.id }
+            emptyLaunchCounts.keys.retainAll(trackedIds)
+        }
         if (focusedTaskId == null) {
             focusedTaskId = visibleTasks().firstOrNull()?.id
         }
@@ -427,7 +465,7 @@ object WorkspaceState {
             placement = TaskPlacement.PENDING_BEAST,
             lastInteractionSequence = nextInteractionSequence(),
             workspace = activeWorkspace,
-            mode = PresentationMode.TABLET,
+            mode = rememberedWidth(packageName, PresentationMode.TABLET),
             floatingWidth = freeformSize?.first ?: .6f,
             floatingHeight = freeformSize?.second ?: .7f,
             splitAnchor = focusedTaskId,
@@ -447,6 +485,7 @@ object WorkspaceState {
         val task = mutableTasks.firstOrNull { it.id == id } ?: return
         if (task.placement != TaskPlacement.PENDING_BEAST || task.pendingDisplayId == displayId) return
         task.pendingDisplayId = displayId
+        task.initialDesktopDisplayId = displayId
         task.beastRequestUntil = SystemClock.uptimeMillis() + BEAST_MOVE_GRACE_MS
         notifyChanged()
         onImmediateSyncRequested?.invoke()
@@ -480,6 +519,21 @@ object WorkspaceState {
         onImmediateSyncRequested?.invoke()
     }
 
+    /** Explicit window choice, unlike hover, wheel, or automatic placement reconciliation. */
+    fun focusForKeyboard(id: Long) {
+        focus(id)
+        requestHostedKeyboardFocus(id)
+    }
+
+    fun requestHostedKeyboardFocus(id: Long) {
+        val target = visibleTasks().firstOrNull { it.id == id && focusedTaskId == id &&
+            it.placement == TaskPlacement.BEAST_VISIBLE } ?: return
+        val taskId = target.androidTaskId ?: return
+        if (target.androidDisplayId <= android.view.Display.DEFAULT_DISPLAY) return
+        android.util.Log.d("HostedKeyboardFocus", "Requested task=$taskId display=${target.androidDisplayId}")
+        com.lateral.privileged.PrivilegedService.focusHostedTaskForKeyboard(taskId, target.androidDisplayId)
+    }
+
     /** Focus the adjacent visible window in the current workspace. */
     fun focusRelative(delta: Int): Boolean {
         if (delta == 0) return false
@@ -510,6 +564,11 @@ object WorkspaceState {
             else -> mode
         }
         if (nextMode != PresentationMode.FULLSCREEN) task.fullscreenReturnMode = null
+        // Only explicit framed choices become defaults. Exiting fullscreen merely restores
+        // this window's own prior width, which need not be the app's last chosen width.
+        if (task.mode != PresentationMode.FULLSCREEN && nextMode != PresentationMode.FULLSCREEN) {
+            prefs?.edit()?.putString(KEY_WIDTH_PREFIX + task.packageName, nextMode.name)?.apply()
+        }
         task.mode = nextMode
         task.placement = TaskPlacement.BEAST_VISIBLE
         task.lastInteractionSequence = nextInteractionSequence()
@@ -556,20 +615,18 @@ object WorkspaceState {
         notifyChanged()
     }
 
+    fun showAllCandidates(): List<BeastTask> = workspaceBulkTargets(tasks, activeWorkspace, restore = true)
+
     fun showAll() {
-        var changed = false
+        val targets = showAllCandidates()
+        if (targets.isEmpty()) return
         val requestUntil = SystemClock.uptimeMillis() + BEAST_MOVE_GRACE_MS
-        mutableTasks.forEach {
-            if (it.placement != TaskPlacement.BEAST_VISIBLE) {
-                it.placement = TaskPlacement.BEAST_VISIBLE
-                it.beastRequestUntil = requestUntil
-                changed = true
-            }
+        targets.forEach {
+            it.placement = TaskPlacement.BEAST_VISIBLE
+            it.beastRequestUntil = requestUntil
         }
-        if (changed) {
-            focusedTaskId = focusedTaskId ?: mutableTasks.firstOrNull()?.id
-            notifyChanged()
-        }
+        focusedTaskId = focusedTaskId ?: targets.first().id
+        notifyChanged()
     }
 
     fun minimizeAll() {
@@ -586,7 +643,7 @@ object WorkspaceState {
         }
     }
 
-    fun closeAllCandidates(): List<BeastTask> = mutableTasks.toList()
+    fun closeAllCandidates(): List<BeastTask> = workspaceBulkTargets(tasks, activeWorkspace, restore = false)
 
     fun commitGeometry(resizedTaskId: Long? = null) {
         resizedTaskId?.let { id -> mutableTasks.firstOrNull { it.id == id }?.let(::rememberFreeformSize) }
@@ -685,10 +742,36 @@ object WorkspaceState {
     }
 
     private const val KEY_STATE = "state.v2"
+    private fun rememberedWidth(packageName: String, fallback: PresentationMode): PresentationMode =
+        framedWidthOrDefault(prefs?.getString(KEY_WIDTH_PREFIX + packageName, null), fallback)
+
     private const val KEY_FREEFORM_SIZES = "freeform_sizes.v1"
+    private const val KEY_WIDTH_PREFIX = "framed_width.v1."
     private const val MISSING_GRACE_POLLS = 3
     private const val BEAST_MOVE_GRACE_MS = 2_500L
     private const val DISPLAY_MODE_HANDOFF_TIMEOUT_MS = 15_000L
+}
+
+internal fun framedWidthOrDefault(saved: String?, fallback: PresentationMode): PresentationMode = when (saved) {
+    PresentationMode.PHONE.name -> PresentationMode.PHONE
+    PresentationMode.TABLET.name -> PresentationMode.TABLET
+    else -> fallback
+}
+
+internal fun shouldWithdrawEmptyLaunch(
+    task: BeastTask,
+    running: PrivilegedService.RunningTaskInventory,
+    live: List<PrivilegedService.TaskSnapshot>,
+    now: Long,
+): Boolean {
+    val source = task.initialDesktopDisplayId ?: return false
+    if (source <= 0 || source in running.displayIds || task.androidTaskId?.let { it in running.taskIds } == true ||
+        task.placement !in setOf(TaskPlacement.PENDING_BEAST, TaskPlacement.BEAST_VISIBLE) ||
+        now < task.beastRequestUntil
+    ) return false
+    return live.count {
+        it.packageName == task.packageName && it.activityName != task.activityName && it.displayId != source
+    } == 1
 }
 
 /** Pure navigation policy: move one card in the requested direction and stop at the edge. */
@@ -701,4 +784,17 @@ internal fun relativeFocusTarget(ids: List<Long>, focusedId: Long?, delta: Int):
         (current + if (delta < 0) -1 else 1).coerceIn(0, ids.lastIndex)
     }
     return ids[target].takeIf { it != focusedId }
+}
+
+// Bulk controls own ordinary desktop windows on this workspace only. A pinned
+// window is shared; a scratchpad is separate; Android phone tasks are never implicit.
+internal fun workspaceBulkTargets(tasks: List<BeastTask>, workspace: Int, restore: Boolean): List<BeastTask> {
+    if (workspace !in 1..10) return emptyList()
+    return tasks.filter { task ->
+        task.workspace == workspace && !task.pinned && task.androidTaskId?.let { it > 0 } == true &&
+            if (restore) task.placement == TaskPlacement.BEAST_MINIMIZED &&
+                task.androidDisplayId > 0 && task.supportsMultiWindow
+            else task.androidDisplayId > 0 &&
+                task.placement in setOf(TaskPlacement.BEAST_VISIBLE, TaskPlacement.BEAST_MINIMIZED)
+    }
 }

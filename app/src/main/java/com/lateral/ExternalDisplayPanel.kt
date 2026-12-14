@@ -53,7 +53,6 @@ object ExternalDisplayPanel {
         }
         val phoneViewHint = TextView(context).apply {
             text = "Enable to offer PhoneView when a keyboard is connected and no external display is present. Accept the pop-up to enter; a working ADB bridge is required. Disconnecting the keyboard or connecting a display exits PhoneView."
-            setTextColor(Color.rgb(150, 162, 166))
         }
         val phoneViewListener: () -> Unit = {
             if (phoneView.isChecked != PhoneView.enabled) phoneView.isChecked = PhoneView.enabled
@@ -71,7 +70,6 @@ object ExternalDisplayPanel {
         panel.addView(profileControls)
         val displayInfo = TextView(context).apply {
             typeface = Typeface.MONOSPACE
-            setTextColor(Color.rgb(210, 220, 218))
             setPadding(0, 0, 0, dp(14))
         }
         val divider = View(context).apply {
@@ -85,12 +83,10 @@ object ExternalDisplayPanel {
         }
         val resolution = TextView(context).apply {
             typeface = Typeface.MONOSPACE
-            setTextColor(Color.rgb(210, 220, 218))
             setPadding(0, dp(8), 0, dp(8))
         }
         val refreshRate = TextView(context).apply {
             typeface = Typeface.MONOSPACE
-            setTextColor(Color.rgb(210, 220, 218))
             setPadding(0, dp(8), 0, dp(8))
         }
         val applyTiming = TextView(context).apply {
@@ -120,7 +116,6 @@ object ExternalDisplayPanel {
         val status = TextView(context).apply {
             typeface = Typeface.MONOSPACE
             textSize = 12f
-            setTextColor(Color.rgb(150, 162, 166))
             setPadding(0, dp(8), 0, dp(12))
         }
         var syncingSwitch = false
@@ -156,8 +151,6 @@ object ExternalDisplayPanel {
             refreshRate.isEnabled = enabled
             applyTiming.isEnabled = enabled
             val disabledColor = Color.rgb(120, 130, 132)
-            resolution.setTextColor(if (enabled) Color.rgb(210, 220, 218) else disabledColor)
-            refreshRate.setTextColor(if (enabled) Color.rgb(210, 220, 218) else disabledColor)
             applyTiming.setTextColor(if (enabled) InputSettings.accentColor else disabledColor)
             if (selected == null) {
                 resolution.text = "Resolution  unavailable"

@@ -18,30 +18,50 @@ class InputController(private val onStatusUpdate: (String) -> Unit) {
     var sensitivity = 1.4f
 
     private var currentDisplay: Display? = null
+    private var touchActive = false
     private var buttonState = 0
     private var pressedDisplay: Display? = null
     private var directPointerCaptured = false
     private var directPointerButton = 0
     private var coordinateWidth = 0f
     private var coordinateHeight = 0f
+    private data class LaserContact(
+        val display: Display,
+        val geometry: WorkspaceCursor.InputGeometry,
+        val helperGeneration: Long,
+        val direct: Boolean,
+        val startX: Float,
+        val startY: Float,
+        val localX: Float,
+        val localY: Float,
+        val gain: Float,
+        var x: Float,
+        var y: Float,
+    )
+    private var laserContact: LaserContact? = null
+    private var deferredAim: Pair<Float, Float>? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pendingScrollDisplayId = -1
     private var pendingScrollX = 0
     private var pendingScrollY = 0
     private var pendingScrollAmount = 0f
+    private var pendingHorizontalScroll = 0f
     private var scrollFrameQueued = false
     private val flushScroll = Runnable {
         scrollFrameQueued = false
         val displayId = pendingScrollDisplayId
         val amount = pendingScrollAmount.coerceIn(-MAX_SCROLL_AXIS, MAX_SCROLL_AXIS)
+        val horizontal = pendingHorizontalScroll.coerceIn(-MAX_SCROLL_AXIS, MAX_SCROLL_AXIS)
         pendingScrollAmount = 0f
-        if (displayId >= 0 && amount != 0f) {
-            if (!BeastInputRouter.scroll(displayId, pendingScrollX, pendingScrollY, amount)) {
+        pendingHorizontalScroll = 0f
+        if (displayId >= 0 && (amount != 0f || horizontal != 0f)) {
+            if (!BeastInputRouter.scroll(displayId, pendingScrollX, pendingScrollY, amount, horizontal)) {
                 PrivilegedService.scrollOnDisplay(
                     displayId,
                     pendingScrollX,
                     pendingScrollY,
                     amount * InputSettings.scrollSensitivity,
+                    horizontal * InputSettings.scrollSensitivity,
                 )
             }
         }
@@ -54,6 +74,7 @@ class InputController(private val onStatusUpdate: (String) -> Unit) {
             cancelActiveButtons()
         }
         currentDisplay = display
+        if (display == null) WorkspaceCursor.hide()
         if (display != null && previous?.displayId != display.displayId) {
             val (width, height) = logicalBounds(display)
             coordinateWidth = width
@@ -66,7 +87,10 @@ class InputController(private val onStatusUpdate: (String) -> Unit) {
 
     fun handleEvent(event: TrackpadEvent) {
         val display = currentDisplay ?: return
+        if (event is TrackpadEvent.Contact) touchActive = event.active
+        WorkspaceCursor.activity(touchActive || buttonState != 0)
         when (event) {
+            is TrackpadEvent.Contact -> Unit
             is TrackpadEvent.Move -> moveBy(display, event.dx, event.dy)
             TrackpadEvent.LeftDown -> button(display, BTN_LEFT, true)
             TrackpadEvent.LeftUp -> button(display, BTN_LEFT, false)
@@ -83,7 +107,8 @@ class InputController(private val onStatusUpdate: (String) -> Unit) {
                     InputSettings.invertTwoFingerScroll
                 }
                 val direction = if (invert) -baseDirection else baseDirection
-                scroll(display, event.dy * direction * TOUCHPAD_SCROLL_MULTIPLIER)
+                scroll(display, event.dy * direction * TOUCHPAD_SCROLL_MULTIPLIER,
+                    event.dx * direction * TOUCHPAD_SCROLL_MULTIPLIER)
             }
             is TrackpadEvent.Pinch -> pinch(display, event.scale)
         }
@@ -91,7 +116,9 @@ class InputController(private val onStatusUpdate: (String) -> Unit) {
 
     /** Raw evdev deltas forwarded by the shell helper after it captures a physical mouse. */
     fun handleMouseDelta(dx: Int, dy: Int, wheel: Int) {
+        if (laserContact != null) return
         val display = currentDisplay ?: return
+        if (dx != 0 || dy != 0 || wheel != 0) WorkspaceCursor.activity(touchActive || buttonState != 0)
         if (dx != 0 || dy != 0) {
             val (width, height) = syncLogicalBounds(display)
             // Match uxspace's raw-mouse calibration: roughly 800 HID ticks span
@@ -106,9 +133,103 @@ class InputController(private val onStatusUpdate: (String) -> Unit) {
     }
 
     fun handleMouseButton(code: Int, pressed: Boolean) {
+        if (laserContact != null) return
         val display = currentDisplay ?: return
         if (code !in BTN_LEFT..BTN_MIDDLE) return
         button(display, code, pressed)
+    }
+
+    internal fun aimLaser(xFraction: Float, yFraction: Float) {
+        if (laserContact != null) {
+            deferredAim = xFraction to yFraction
+            return
+        }
+        val display = currentDisplay ?: return
+        if (buttonState != 0) return
+        val (width, height) = syncLogicalBounds(display)
+        val x = (xFraction * width).coerceIn(0f, width - 1f)
+        val y = (yFraction * height).coerceIn(0f, height - 1f)
+        if (x.roundToInt() == cursorX.roundToInt() && y.roundToInt() == cursorY.roundToInt() &&
+            WorkspaceCursor.position().visible) return
+        cursorX = x
+        cursorY = y
+        publishCursor(display, width, height)
+    }
+
+    internal fun tapLaser() {
+        if (startLaserTouch(0f, 0f, 1)) updateLaserTouch(0f, 0f, MotionEvent.ACTION_UP)
+    }
+
+    internal fun startLaserTouch(localX: Float, localY: Float, padWidth: Int): Boolean {
+        val display = currentDisplay ?: return false
+        if (laserContact != null || buttonState != 0 || padWidth <= 0 || !display.isValid ||
+            !WorkspaceCursor.position().laser || !PrivilegedService.isBridgeReady()) return false
+        val (geometry, rendered) = WorkspaceCursor.lastLaserDraw(display.displayId) ?: return false
+        val w = geometry.viewport.width.toFloat()
+        val h = geometry.viewport.height.toFloat()
+        val x = (rendered.xFraction * w).coerceIn(0f, w - 1f)
+        val y = (rendered.yFraction * h).coerceIn(0f, h - 1f)
+        val screenX = (w / 2f + (x - w / 2f) * geometry.scaleX).roundToInt()
+        val screenY = y.roundToInt()
+        val newer = WorkspaceCursor.position()
+        deferredAim = newer.xFraction to newer.yFraction
+        val generation = PrivilegedService.helperGeneration
+        val direct = BeastInputRouter.pointer(display.displayId, screenX, screenY, MotionEvent.ACTION_DOWN,
+            MotionEvent.BUTTON_PRIMARY, MotionEvent.BUTTON_PRIMARY)
+        if (!direct) PrivilegedService.injectTouch(display.displayId, screenX, screenY, MotionEvent.ACTION_DOWN)
+        laserContact = LaserContact(display, geometry, generation, direct, x, y, localX, localY, w / padWidth, x, y)
+        cursorX = x
+        cursorY = y
+        publishCursor(display, w, h)
+        return true
+    }
+
+    internal fun updateLaserTouch(localX: Float, localY: Float, action: Int) {
+        val contact = laserContact ?: return
+        if (currentDisplay?.displayId != contact.display.displayId ||
+            WorkspaceCursor.inputGeometry(contact.display.displayId) != contact.geometry ||
+            !contact.display.isValid || contact.helperGeneration != PrivilegedService.helperGeneration) {
+            cancelLaserTouch()
+            return
+        }
+        val w = contact.geometry.viewport.width.toFloat()
+        val h = contact.geometry.viewport.height.toFloat()
+        contact.x = (contact.startX + (localX - contact.localX) * contact.gain).coerceIn(0f, w - 1f)
+        contact.y = (contact.startY + (localY - contact.localY) * contact.gain).coerceIn(0f, h - 1f)
+        dispatchLaserTouch(contact, action)
+        if (action == MotionEvent.ACTION_UP) finishLaserTouch(restoreAim = true)
+        else {
+            cursorX = contact.x
+            cursorY = contact.y
+            publishCursor(contact.display, w, h)
+        }
+    }
+
+    internal fun cancelLaserTouch(restoreAim: Boolean = true) {
+        val contact = laserContact
+        if (contact != null && contact.display.isValid && contact.helperGeneration == PrivilegedService.helperGeneration) {
+            dispatchLaserTouch(contact, MotionEvent.ACTION_CANCEL)
+        }
+        finishLaserTouch(restoreAim)
+    }
+
+    private fun dispatchLaserTouch(contact: LaserContact, action: Int) {
+        val half = contact.geometry.viewport.width / 2f
+        val x = (half + (contact.x - half) * contact.geometry.scaleX).roundToInt()
+        val y = contact.y.roundToInt()
+        if (contact.direct) {
+            val buttons = if (action == MotionEvent.ACTION_MOVE) MotionEvent.BUTTON_PRIMARY else 0
+            BeastInputRouter.pointer(contact.display.displayId, x, y, action, MotionEvent.BUTTON_PRIMARY, buttons)
+        } else {
+            PrivilegedService.injectTouch(contact.display.displayId, x, y, action)
+        }
+    }
+
+    private fun finishLaserTouch(restoreAim: Boolean) {
+        laserContact = null
+        val aim = deferredAim
+        deferredAim = null
+        if (restoreAim && aim != null) aimLaser(aim.first, aim.second)
     }
 
     fun sendText(text: String) {
@@ -169,6 +290,7 @@ class InputController(private val onStatusUpdate: (String) -> Unit) {
             logicalBounds(targetDisplay)
         }
         buttonState = if (pressed) oldButtonState or androidButton else oldButtonState and androidButton.inv()
+        WorkspaceCursor.activity(touchActive || buttonState != 0)
         val (inputX, inputY) = inputPoint(targetDisplay, width)
         if (pressed && oldButtonState == 0) {
             directPointerCaptured = BeastInputRouter.pointer(
@@ -222,6 +344,9 @@ class InputController(private val onStatusUpdate: (String) -> Unit) {
 
     /** End an in-flight stream on the display that received DOWN, never on a new display. */
     fun cancelActiveButtons() {
+        cancelLaserTouch(restoreAim = false)
+        touchActive = false
+        WorkspaceCursor.hide()
         val target = pressedDisplay ?: run {
             buttonState = 0
             directPointerCaptured = false
@@ -274,15 +399,16 @@ class InputController(private val onStatusUpdate: (String) -> Unit) {
         onStatusUpdate("Beast ${if (code == BTN_RIGHT) "right click" else "click"}")
     }
 
-    private fun scroll(display: Display, amount: Float) {
+    private fun scroll(display: Display, amount: Float, horizontal: Float = 0f) {
         val (width, _) = syncLogicalBounds(display)
-        if (amount == 0f) return
+        if (amount == 0f && horizontal == 0f) return
         if (pendingScrollDisplayId != -1 && pendingScrollDisplayId != display.displayId) flushPendingScroll()
         pendingScrollDisplayId = display.displayId
         val (inputX, inputY) = inputPoint(display, width)
         pendingScrollX = inputX
         pendingScrollY = inputY
         pendingScrollAmount += amount
+        pendingHorizontalScroll += horizontal
         if (!scrollFrameQueued) {
             scrollFrameQueued = true
             mainHandler.postDelayed(flushScroll, SCROLL_BATCH_INTERVAL_MS)
@@ -318,7 +444,7 @@ class InputController(private val onStatusUpdate: (String) -> Unit) {
 
     private fun flushPendingScroll() {
         mainHandler.removeCallbacks(flushScroll)
-        if (!scrollFrameQueued && pendingScrollAmount == 0f) return
+        if (!scrollFrameQueued && pendingScrollAmount == 0f && pendingHorizontalScroll == 0f) return
         flushScroll.run()
     }
 

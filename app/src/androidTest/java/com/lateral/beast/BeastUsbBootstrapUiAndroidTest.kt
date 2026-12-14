@@ -48,7 +48,7 @@ class BeastUsbBootstrapUiAndroidTest {
             PrivilegedService.taskSnapshots().filter { it.packageName == instrumentation.context.packageName }
                 .forEach { PrivilegedService.removeTask(it.taskId) }
             instrumentation.runOnMainSync {
-                WorkspaceState.closeAllCandidates().filter { it.packageName == instrumentation.context.packageName }.forEach {
+                WorkspaceState.tasks.filter { it.packageName == instrumentation.context.packageName }.forEach {
                     it.androidTaskId?.let { taskId -> PrivilegedService.removeTask(taskId) }
                     WorkspaceState.removeClosed(it.id)
                 }
@@ -161,7 +161,7 @@ class BeastUsbBootstrapUiAndroidTest {
         } finally {
             PrivilegedService.taskSnapshots().filter { it.packageName == instrumentation.context.packageName }
                 .forEach { runCatching { PrivilegedService.removeTask(it.taskId) } }
-            instrumentation.runOnMainSync { WorkspaceState.closeAllCandidates().filter { it.packageName == instrumentation.context.packageName }.forEach { it.androidTaskId?.let { id -> runCatching { PrivilegedService.removeTask(id) } }; WorkspaceState.removeClosed(it.id) } }
+            instrumentation.runOnMainSync { WorkspaceState.tasks.filter { it.packageName == instrumentation.context.packageName }.forEach { it.androidTaskId?.let { id -> runCatching { PrivilegedService.removeTask(id) } }; WorkspaceState.removeClosed(it.id) } }
             if (helperPid.matches(Regex("[0-9]+"))) shell("kill $helperPid")
             instrumentation.runOnMainSync {
                 phone?.finishAndRemoveTask()

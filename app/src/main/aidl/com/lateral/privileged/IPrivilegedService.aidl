@@ -204,4 +204,9 @@ interface IPrivilegedService {
     oneway void closeProtectedOutput(IBinder owner) = 54;
     /** PNG of the composed secondary output, with Android's secure layers excluded. */
     ParcelFileDescriptor captureExternalDisplay(int displayId) = 55;
+    /** Give keyboard focus to the exact foreground task on a helper-owned hosted display. */
+    boolean focusHostedTaskForKeyboard(int taskId, int displayId) = 56;
+    /** Close an existing task only while it remains on the specified helper-owned display. */
+    boolean removeHostedTask(int taskId, int displayId) = 57;
+    void injectScrollAxes(int displayId, int x, int y, float vScroll, float hScroll) = 58;
 }

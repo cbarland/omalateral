@@ -63,10 +63,12 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
         val ACTION_SHOW_LAUNCHER = BuildConfig.APPLICATION_ID + ".action.SHOW_BEAST_LAUNCHER"
         val ACTION_SHOW_APPS = BuildConfig.APPLICATION_ID + ".action.SHOW_BEAST_APPS"
         val ACTION_SHOW_WIDGETS = BuildConfig.APPLICATION_ID + ".action.SHOW_BEAST_WIDGETS"
-        private const val SHOW_ALL_BATCH_TIMEOUT_MS = 6_000L
-        private const val TOOLBAR_TEXT_SIZE = 11f
+
+        private const val TOOLBAR_TEXT_SIZE = 12f
         private const val SYSTEM_STATUS_INTERVAL_MS = 1_000L
         private const val APP_DECORATOR_HEIGHT_DP = 32
+        // Reference chrome at the standard 1.10x shell scale, not the live shell size.
+        private const val APP_DENSITY_REFERENCE_CHROME_DP = 82
         private const val APP_DECORATOR_MIN_WIDTH_DP = 300
         private const val TAG = "Lateral/Beast"
         private val BACKGROUND get() = InputSettings.theme.darkerBackground
@@ -107,15 +109,17 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
     /** Scales rendered content, including the cursor, but leaves Android's logical input grid intact. */
     private lateinit var aspectLayer: FrameLayout
     private lateinit var workspaceSurface: DesktopWorkspaceView
-    private lateinit var taskStrip: FrameLayout
+    private lateinit var taskStrip: LinearLayout
+    private var stripFocusedId: Long? = null
+    private var stripMotion: DesktopWindowMotion? = null
+    private var motionWorkspace: Int? = null
+    private var motionOrder: List<Long> = emptyList()
+    private var motionModes: Map<Long, PresentationMode> = emptyMap()
+    private var motionMinimized: Set<Long> = emptySet()
     private lateinit var workspaceTabs: LinearLayout
     private lateinit var shellIndicators: TextView
     private var workspaceTabsKey: String? = null
     private val omarchyShortcutHandler: (OmarchyShortcut) -> Unit = { handleOmarchyShortcut(it) }
-    private data class WindowDrag(val id: Long, val resize: Boolean, val x: Int, val y: Int, val bounds: WindowBounds,
-        val wasFloating: Boolean, val savedLayout: String?, val tileTargets: Map<Long, Rect> = emptyMap(),
-        val detached: Boolean = false)
-    private var windowDrag: WindowDrag? = null
     private lateinit var toolbar: FrameLayout
     private data class ToolbarRenderKey(
         val theme: com.lateral.OmarchyTheme,
@@ -232,8 +236,7 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
         hoverUpdateQueued = false
         updateBeastHoverAtCursor()
     }
-    private val pendingShowAllTaskIds = linkedSetOf<Long>()
-    private val showAllTimeout = Runnable(::finishShowAllBatch)
+
     private val systemStatusTicker = object : Runnable {
         override fun run() {
             renderSearchStatus()
@@ -322,7 +325,7 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
             if (isFinishing || isDestroyed || !::workspaceSurface.isInitialized) return@postOnAnimation
             updateHorizontalAspectCorrection()
             updateTaskSizes()
-            cards.values.forEach { it.renderedVerticalScale = renderedVerticalScale() }
+            cards.values.forEach(::applyHostedDisplayGeometry)
             // Wait until card measurements have settled, then reassert each hosted
             // producer's buffer/display geometry. This repairs the short, top-aligned
             // app frame some devices restore after their screen powers back on.
@@ -407,6 +410,7 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
     }
 
     override fun onDestroy() {
+        stripMotion?.cancel()
         workspaceMenu?.dismiss()
         if (presenceReceiverRegistered) unregisterReceiver(presenceReceiver)
         desktopLongPress.cancel()
@@ -423,8 +427,7 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
         routedPointerCard = null
         routedPointerButton = 0
         BeastInputRouter.detach(this)
-        if (::root.isInitialized) root.removeCallbacks(showAllTimeout)
-        pendingShowAllTaskIds.clear()
+
         screenshotController.close()
         launcherLease?.release()
         launcherLease = null
@@ -596,15 +599,6 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
     private var routedLauncherButton = 0
     private var routedLauncherDownAt = 0L
     private val desktopLongPress = DesktopLongPress()
-    private var homePressX = 0
-    private var homePressY = 0
-    private var homePressDownAt = 0L
-    private val remoteHomePress = Runnable {
-        if (!isFinishing && !isDestroyed && desktopAt(homePressX, homePressY)) {
-            dispatchLauncherTouch(root, homePressX, homePressY, MotionEvent.ACTION_CANCEL, homePressDownAt)
-            showHomeMenu()
-        }
-    }
     private var nativeDesktopSecondary = false
     private var secondaryDownX = 0
     private var secondaryDownY = 0
@@ -631,24 +625,11 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-        if (sharedDesktop) when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                root.removeCallbacks(remoteHomePress)
-                homePressX = event.rawX.toInt()
-                homePressY = event.rawY.toInt()
-                homePressDownAt = event.downTime
-                if (desktopAt(homePressX, homePressY))
-                    root.postDelayed(remoteHomePress, android.view.ViewConfiguration.getLongPressTimeout().toLong() - 50L)
-            }
-            MotionEvent.ACTION_MOVE -> {
-                val slop = android.view.ViewConfiguration.get(this).scaledTouchSlop
-                if (kotlin.math.abs(event.rawX.toInt() - homePressX) > slop ||
-                    kotlin.math.abs(event.rawY.toInt() - homePressY) > slop) root.removeCallbacks(remoteHomePress)
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> root.removeCallbacks(remoteHomePress)
+        if (event.actionMasked == MotionEvent.ACTION_DOWN && scrollbarAt(event.rawX.toInt(), event.rawY.toInt()) &&
+            (!event.isFromSource(android.view.InputDevice.SOURCE_MOUSE) || event.buttonState == MotionEvent.BUTTON_PRIMARY)) {
+            desktopLongPress.cancel()
+            return super.dispatchTouchEvent(event)
         }
-        if (!phoneViewSession && handleWindowDrag(event.rawX.toInt(), event.rawY.toInt(), event.actionMasked,
-                if (event.buttonState and MotionEvent.BUTTON_SECONDARY != 0) MotionEvent.BUTTON_SECONDARY else MotionEvent.BUTTON_PRIMARY)) return true
         if (nativeLauncherOutside || (event.actionMasked == MotionEvent.ACTION_DOWN &&
                 launcherActive && !desktopAt(event.rawX.toInt(), event.rawY.toInt()))) {
             nativeLauncherOutside = true
@@ -787,11 +768,13 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
         return view.takeIf { it.isEnabled && it.isBeastHoverTarget() }
     }
 
-    override fun routeAppScroll(displayId: Int, x: Int, y: Int, amount: Float): Boolean {
+    override fun routeAppScroll(displayId: Int, x: Int, y: Int, amount: Float, horizontal: Float): Boolean {
         if (display?.displayId != displayId) return false
         if (omaDesktop?.popupScroll(x, y, amount * InputSettings.scrollSensitivity) == true) return true
         if (!launcherActive && TransientPanelCoordinator.isActiveOnDisplay(displayId)) return false
         if (desktopAt(x, y)) {
+            val panned = horizontal != 0f && !launcherActive && panWorkspace(x, y, horizontal)
+            if (panned && amount == 0f) return true
             val properties = arrayOf(MotionEvent.PointerProperties().apply {
                 id = 0
                 toolType = MotionEvent.TOOL_TYPE_MOUSE
@@ -800,6 +783,7 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
                 this.x = x.toFloat()
                 this.y = y.toFloat()
                 setAxisValue(MotionEvent.AXIS_VSCROLL, amount * InputSettings.scrollSensitivity)
+                if (!panned) setAxisValue(MotionEvent.AXIS_HSCROLL, horizontal * InputSettings.scrollSensitivity)
             })
             val now = SystemClock.uptimeMillis()
             val event = MotionEvent.obtain(now, now, MotionEvent.ACTION_SCROLL, 1, properties, coords,
@@ -808,7 +792,18 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
             return true
         }
         if (TransientPanelCoordinator.isActiveOnDisplay(displayId)) return false
-        return visibleCardsTopFirst().any { it.routeScrollAt(x, y, amount) }
+        return visibleCardsTopFirst().any { it.routeScrollAt(x, y, amount, horizontal) }
+    }
+
+    private fun panWorkspace(x: Int, y: Int, horizontal: Float): Boolean {
+        val bounds = Rect()
+        if (!workspaceSurface.getGlobalVisibleRect(bounds) || !bounds.contains(x, y)) return false
+        val direction = if (horizontal > 0f) 1 else -1
+        if (!workspaceSurface.canScrollHorizontally(direction)) return false
+        val scale = android.view.ViewConfiguration.get(this).scaledHorizontalScrollFactor
+        val pixels = (horizontal * InputSettings.scrollSensitivity * scale).roundToInt()
+        workspaceSurface.scrollBy(pixels, 0)
+        return true
     }
 
     override fun routeAppPinch(displayId: Int, x: Int, y: Int, scale: Float): Boolean {
@@ -819,6 +814,11 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
         return visibleCardsTopFirst().any { it.routePinchAt(x, y, scale) }
     }
 
+    private fun scrollbarAt(x: Int, y: Int): Boolean =
+        ::workspaceSurface.isInitialized && !launcherActive &&
+            !TransientPanelCoordinator.isActiveOnDisplay(display?.displayId ?: -1) &&
+            workspaceSurface.isScrollbarHitAt(x, y)
+
     override fun routeAppClick(displayId: Int, x: Int, y: Int, button: Int): Boolean {
         if (display?.displayId != displayId) return false
         if (omaDesktop?.popupClick(x, y, button) == true) return true
@@ -828,8 +828,8 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
         }
         if (!launcherActive && TransientPanelCoordinator.isActiveOnDisplay(displayId)) return false
         desktopLongPress.cancel()
-        if (desktopAt(x, y)) {
-            desktopFocused = true
+        if (desktopAt(x, y) || (button == MotionEvent.BUTTON_PRIMARY && scrollbarAt(x, y))) {
+            if (!scrollbarAt(x, y)) desktopFocused = true
             if (button == MotionEvent.BUTTON_PRIMARY) {
                 val target = root
                 val downAt = SystemClock.uptimeMillis()
@@ -860,8 +860,8 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
         buttonState: Int,
     ): Boolean {
         if (display?.displayId != displayId) return false
-        if (!phoneViewSession && handleWindowDrag(x, y, action, button)) return true
-        if (omaDesktop?.popupPointer(x, y, action, button) == true) return true
+        val captured = routedLauncherRoot != null || routedPointerCard != null || routedFullscreenExitPointer
+        if (!captured && omaDesktop?.popupPointer(x, y, action, button) == true) return true
         routedLauncherRoot?.let { target ->
             // Consume the captured stream even if dismissal/rebuilding removes the view.
             val valid = target === root && routedLauncherView === launcher &&
@@ -892,13 +892,14 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
             }
             return true
         }
-        if (!launcherActive && TransientPanelCoordinator.isActiveOnDisplay(displayId)) return false
-        if (action == MotionEvent.ACTION_DOWN && (desktopAt(x, y) || launcherActive)) {
+        if (!captured && !launcherActive && TransientPanelCoordinator.isActiveOnDisplay(displayId)) return false
+        val scrollbarDown = action == MotionEvent.ACTION_DOWN && button == MotionEvent.BUTTON_PRIMARY && scrollbarAt(x, y)
+        if (action == MotionEvent.ACTION_DOWN && (desktopAt(x, y) || launcherActive || scrollbarDown)) {
             desktopLongPress.cancel()
             secondaryDownX = x
             secondaryDownY = y
             secondaryCancelled = false
-            desktopFocused = true
+            if (!scrollbarDown) desktopFocused = true
             if (action == MotionEvent.ACTION_DOWN) {
                 routedPointerCard?.cancelRoutedPointer()
                 routedPointerCard = null
@@ -908,14 +909,14 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
                 routedLauncherLease = launcherLease
                 routedLauncherButton = button
                 routedLauncherDownAt = SystemClock.uptimeMillis()
-                routedLauncherOutside = !desktopAt(x, y)
+                routedLauncherOutside = !desktopAt(x, y) && !scrollbarDown
                 if (button == MotionEvent.BUTTON_PRIMARY && !routedLauncherOutside) {
                     dispatchLauncherTouch(root, x, y, action, routedLauncherDownAt)
                 }
             }
             return true
         }
-        if (TransientPanelCoordinator.isActiveOnDisplay(displayId)) return false
+        if (!captured && TransientPanelCoordinator.isActiveOnDisplay(displayId)) return false
         if (action == MotionEvent.ACTION_DOWN) {
             desktopLongPress.cancel()
             desktopFocused = false
@@ -1024,11 +1025,21 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
         shell.addView(toolbar, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, uiDp(26),
         ))
-        workspaceSurface = DesktopWorkspaceView(this) { x, y ->
+        workspaceSurface = DesktopWorkspaceView(this, showOverflowScrollbar = !phoneViewSession) { x, y ->
             omaDesktop == null || windowAt(x, y)
         }
-        taskStrip = FrameLayout(this)
-        workspaceSurface.addView(taskStrip, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        stripMotion?.cancel()
+        stripMotion = DesktopWindowMotion(workspaceSurface)
+        motionWorkspace = null
+        motionOrder = emptyList()
+        motionModes = emptyMap()
+        motionMinimized = emptySet()
+        workspaceSurface.isFillViewport = true
+        taskStrip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+        }
+        workspaceSurface.addView(taskStrip, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT))
         shell.addView(workspaceSurface, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         aspectLayer.addView(shell, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
@@ -1038,7 +1049,7 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
         }
         aspectLayer.addView(fullscreenLayer, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         val embedded: () -> DesktopSession = {
-            OmaDesktop(this, ::hideLauncher) { panelOpen ->
+            OmaDesktop(this, ::hideLauncher, uiElementScale) { panelOpen ->
                 // Compose may report the outgoing panel closed before a new search opens.
                 // Phone search still owns the modal session throughout that transition.
                 setLauncherActive(panelOpen || LauncherSearchSession.active)
@@ -1059,7 +1070,7 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
         aspectLayer.addView(launcher, 0, FrameLayout.LayoutParams(-1, -1).apply {
             topMargin = uiDp(26)
         })
-        cursorOverlay = BeastCursorOverlay(this)
+        cursorOverlay = BeastCursorOverlay(this, reportsLaserPresentation = !phoneViewSession) { display?.displayId ?: -1 }
         cursorOverlay.translationZ = 2f
         aspectLayer.addView(cursorOverlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         setContentView(root)
@@ -1071,9 +1082,8 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
 
         root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             WorkspaceCursor.publishViewport(display?.displayId ?: -1, root.width, root.height)
-            if (!phoneViewSession && !WorkspaceCursor.position().visible) WorkspaceCursor.moveTo(root.width / 2f, root.height / 2f, root.width.toFloat(), root.height.toFloat())
             updateHorizontalAspectCorrection()
-            cards.values.forEach { it.renderedVerticalScale = renderedVerticalScale() }
+            cards.values.forEach(::applyHostedDisplayGeometry)
             keepCursorOnTop()
         }
 
@@ -1211,6 +1221,15 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
         return (mode.physicalHeight.toFloat() / root.height).coerceIn(.1f, 1f)
     }
 
+    private fun applyHostedDisplayGeometry(card: BeastTaskCard) {
+        val verticalScale = renderedVerticalScale()
+        // Do not briefly publish an unmeasured new root during a shell-only rebuild.
+        if (!phoneViewSession && (!::root.isInitialized || root.height <= 0)) return
+        val referenceHeight = if (phoneViewSession) null else
+            (root.height - dp(APP_DENSITY_REFERENCE_CHROME_DP)).coerceAtLeast(1) * verticalScale
+        card.updateDensityGeometry(verticalScale, referenceHeight)
+    }
+
     private fun rebuildUiForElementScale() {
         val launcherWasVisible = ::launcher.isInitialized && launcherActive
         buildUi()
@@ -1227,6 +1246,23 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
         // An explicit launcher request becomes visible immediately, then receives its
         // Android task ID during reconciliation. Baseline imports remain PHONE/minimized.
         val shownTasks = WorkspaceState.visibleTasks()
+        val fullscreen = shownTasks.firstOrNull {
+            it.id == WorkspaceState.focusedTaskId && it.mode == PresentationMode.FULLSCREEN
+        }
+        val workspace = WorkspaceState.activeWorkspace
+        val nextOrder = shownTasks.map { it.id }
+        val nextModes = shownTasks.associate { it.id to it.mode }
+        val resized = nextModes.keys.filterTo(hashSetOf()) { id ->
+            val before = motionModes[id]
+            val after = nextModes[id]
+            before != null && before != after &&
+                before != PresentationMode.FULLSCREEN && after != PresentationMode.FULLSCREEN
+        }
+        val nextMinimized = tasks.filter { it.placement == TaskPlacement.BEAST_MINIMIZED }.mapTo(hashSetOf()) { it.id }
+        val sameStrip = !phoneViewSession && fullscreen == null && motionWorkspace == workspace &&
+            workspaceSurface.visibility == View.VISIBLE
+        val plan = windowMotionPlan(motionOrder, nextOrder, motionMinimized, nextMinimized)
+        val previous = motionOrder.mapNotNull { id -> cards[id]?.let { id to it } }.toMap()
         if (shownTasks.isEmpty()) desktopFocused = true
         val liveIds = tasks.mapTo(hashSetOf()) { it.id }
         cards.keys.filterNot(liveIds::contains).forEach { id ->
@@ -1240,19 +1276,30 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
             card.uiScale = uiElementScale
             card.fontScale = uiFontScale
             card.phoneAppConfiguration = phoneAppConfiguration()
-            card.renderedVerticalScale = this@BeastActivity.renderedVerticalScale()
+            applyHostedDisplayGeometry(card)
             card.omarchyChrome = !phoneViewSession
             card.bind(task, WorkspaceState.focusedTaskId == task.id)
         }
+
+        val next = shownTasks.associate { it.id to cards.getValue(it.id) }
+        if (sameStrip && (plan.hasMotion || resized.isNotEmpty())) {
+            val affected = (previous.values + next.values).distinct()
+            stripMotion?.play(plan, resized, previous, next, InputSettings.accentColor, dp(20).toFloat()) {
+                affected.none { it.hasProtectedContent() }
+            }
+        } else if (!sameStrip || motionOrder != nextOrder) {
+            stripMotion?.cancel()
+        }
+        motionWorkspace = if (fullscreen == null) workspace else null
+        motionOrder = nextOrder
+        motionModes = nextModes
+        motionMinimized = nextMinimized
 
         for (index in taskStrip.childCount - 1 downTo 0) {
             val card = taskStrip.getChildAt(index) as? BeastTaskCard ?: continue
             if (shownTasks.none { cards[it.id] === card }) taskStrip.removeViewAt(index)
         }
 
-        val fullscreen = shownTasks.firstOrNull {
-            it.id == WorkspaceState.focusedTaskId && it.mode == PresentationMode.FULLSCREEN
-        }
         if (fullscreen != null) {
             workspaceSurface.visibility = View.GONE
             fullscreenLayer.visibility = View.VISIBLE
@@ -1279,6 +1326,11 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
                 }
             }
             updateTaskSizes()
+            val focusedId = WorkspaceState.focusedTaskId
+            if (focusedId != stripFocusedId) {
+                stripFocusedId = focusedId
+                revealFocusedTask()
+            }
         }
         renderToolbar()
         renderWorkspaceTabs()
@@ -1289,7 +1341,7 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
         uiScale = uiElementScale
         fontScale = uiFontScale
         phoneAppConfiguration = phoneAppConfiguration()
-        renderedVerticalScale = this@BeastActivity.renderedVerticalScale()
+        this@BeastActivity.applyHostedDisplayGeometry(this)
         bind(task, false)
         onFocus = { focusTask(task) }
         onBack = { performBack() }
@@ -1310,16 +1362,13 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
             )
         }
         onMinimize = { WorkspaceState.minimize(task.id) }
+        onProtectedContent = { stripMotion?.cancel() }
         onCaptureApp = {
             requestScreenshot(BeastScreenshotController.ScreenshotTarget.FOCUSED_APP)
         }
         onWindowMenu = {
             focusTask(task)
             showCommands(task.label.uppercase(Locale.getDefault()), "WINDOW  /  ${task.mode.name.lowercase()}  /  ${InputSettings.theme.name}", listOf(
-                WorkspaceCommand("FLOAT / TILE", "Super+T") { WorkspaceState.toggleFloating(task.id) },
-                WorkspaceCommand("FULL WIDTH", "Keep the top bar · Super+Alt+F") { WorkspaceState.toggleMaximized(task.id) },
-                WorkspaceCommand("PIN / UNPIN", "Follow workspace changes · Super+O") { WorkspaceState.toggleFloating(task.id, pin = true) },
-                WorkspaceCommand("GROUP / UNGROUP", "New windows join the group · Super+G") { WorkspaceState.toggleGroup(task.id) },
                 WorkspaceCommand("MOVE TO WORKSPACE", "Super+Shift+1–0") { showCommands("MOVE WINDOW", task.label, (1..10).map { workspace -> WorkspaceCommand("WORKSPACE $workspace", "Move and follow") { WorkspaceState.moveToWorkspace(task.id, workspace) } }) },
                 WorkspaceCommand("PHONE WIDTH", "Tall Android layout") { WorkspaceState.setMode(task.id, PresentationMode.PHONE) },
                 WorkspaceCommand("TABLET WIDTH", "Room for desktop-style apps") { WorkspaceState.setMode(task.id, PresentationMode.TABLET) },
@@ -1333,10 +1382,7 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
         onDisplayReady = { displayId ->
             WorkspaceState.markPendingDisplayReady(task.id, displayId)
         }
-        onTaskHosted = {
-            WorkspaceState.markPendingHosted(task.id)
-            onShowAllTaskHosted(task.id)
-        }
+        onTaskHosted = { WorkspaceState.markPendingHosted(task.id) }
         onRestoreFailed = { result ->
             Log.w(
                 TAG,
@@ -1350,28 +1396,40 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
     }
 
     private fun updateTaskSizes() {
-        val width = workspaceSurface.width
-        val height = workspaceSurface.height
-        if (width <= 0 || height <= 0) return
-        val bounds = WorkspaceState.windowBounds(width, height, dp(10), dp(10))
-        bounds.forEach { (id, box) ->
-            val card = cards[id] ?: return@forEach
-            if (card.parent !== taskStrip) return@forEach
-            val current = card.layoutParams as? FrameLayout.LayoutParams
-            if (current?.width != box.width || current.height != box.height ||
-                current.leftMargin != box.x || current.topMargin != box.y) {
-                card.layoutParams = FrameLayout.LayoutParams(box.width, box.height).apply {
-                    leftMargin = box.x; topMargin = box.y
-                }
-            }
+        val height = workspaceSurface.height - taskStrip.paddingTop - taskStrip.paddingBottom
+        val border = dp(OMARCHY_WINDOW_BORDER_DP) * 2
+        val contentHeight = height - (dp(APP_DECORATOR_HEIGHT_DP) * uiElementScale.coerceIn(.85f, 1.15f)).roundToInt() - border
+        if (contentHeight <= 0) return
+        val profile = displayProfile()
+        for (task in WorkspaceState.visibleTasks()) {
+            val card = cards[task.id] ?: continue
+            if (card.parent !== taskStrip) continue
+            val aspect = if (task.mode == PresentationMode.PHONE) profile.phoneAspect else profile.tabletAspect
+            val width = (contentHeight * aspect).roundToInt().coerceAtLeast(1) + border
+            val margin = dp(12)
+            val current = card.layoutParams as? LinearLayout.LayoutParams
+            if (current?.width == width && current.height == ViewGroup.LayoutParams.MATCH_PARENT && current.marginEnd == margin) continue
+            card.layoutParams = LinearLayout.LayoutParams(width, ViewGroup.LayoutParams.MATCH_PARENT).apply { marginEnd = margin }
         }
-        WorkspaceState.visibleTasks().filter { it.floating || it.pinned || it.workspace == 0 }
-            .forEach { cards[it.id]?.bringToFront() }
-        WorkspaceState.tasks.firstOrNull {
-            it.id == WorkspaceState.focusedTaskId && (it.floating || it.pinned || it.maximized || it.workspace == 0)
-        }?.let { cards[it.id]?.bringToFront() }
     }
 
+    private fun revealFocusedTask() {
+        val id = WorkspaceState.focusedTaskId ?: return
+        workspaceSurface.post {
+            if (WorkspaceState.focusedTaskId != id) return@post
+            val card = cards[id] ?: return@post
+            if (card.parent !== taskStrip || card.width <= 0) return@post
+            val left = workspaceSurface.scrollX
+            val right = left + workspaceSurface.width
+            val margin = dp(12)
+            val target = when {
+                card.left < left + margin -> card.left - margin
+                card.right > right - margin -> card.right - workspaceSurface.width + margin
+                else -> return@post
+            }
+            workspaceSurface.smoothScrollTo(target.coerceIn(0, (taskStrip.width - workspaceSurface.width).coerceAtLeast(0)), 0)
+        }
+    }
 
     /** Top bar contains workspace navigation, launcher panes, and desktop controls. */
     private fun renderToolbar() {
@@ -1401,15 +1459,9 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
         val trailing = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         val windows = action("≡", "Open windows · Alt+Tab", ::showWindowSwitcher)
         trailing.addView(windows, LinearLayout.LayoutParams(-2, -1))
-        val appsButton = action("▦", "Applications · Super+D", ::showAppsPane)
-        trailing.addView(appsButton, LinearLayout.LayoutParams(-2, -1))
-        val widgetsButton = action("▤", "Omalauncher widgets", ::showWidgetsPane)
-        trailing.addView(widgetsButton, LinearLayout.LayoutParams(-2, -1))
-        val searchButton = action("⌕", "Search apps or ask an agent · Super+A", ::showLauncher)
-        trailing.addView(searchButton, LinearLayout.LayoutParams(-2, -1))
         shellIndicators = action(systemIndicatorsText(), "Network, battery and desktop settings", ::showInputSettings)
         trailing.addView(shellIndicators, LinearLayout.LayoutParams(-2, -1))
-        optional += listOf(windows, appsButton, widgetsButton, searchButton, shellIndicators)
+        optional += listOf(windows, shellIndicators)
         systemStatus = label(systemStatusText(), TOOLBAR_TEXT_SIZE, InputSettings.theme.brightForeground).apply {
             gravity = Gravity.CENTER
             contentDescription = "Day and time"
@@ -1451,7 +1503,7 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
         workspaces.forEach { number ->
             val active = number == WorkspaceState.activeWorkspace
             val symbol = if (active) " ▣" else ""
-            workspaceTabs.addView(label("$number$symbol", TOOLBAR_TEXT_SIZE, if (active) ACCENT else if (number in occupied) InputSettings.theme.foreground else InputSettings.theme.muted).apply {
+            workspaceTabs.addView(label("$number$symbol", TOOLBAR_TEXT_SIZE, if (active) ACCENT else InputSettings.theme.foreground).apply {
                 gravity = Gravity.CENTER; setPadding(uiDp(7), 0, uiDp(7), 0)
                 setSingleLine(true); includeFontPadding = false
                 contentDescription = "Workspace $number${if (active) ", active" else ""}"
@@ -1462,7 +1514,10 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
     }
 
     private fun showWindowSwitcher() = showCommands("WINDOWS", "Select a window to switch to its workspace", WorkspaceState.tasks.map { task ->
-        WorkspaceCommand(task.label, "Workspace ${if (task.workspace == 0) "scratchpad" else task.workspace.toString()}${if (task.pinned) " · pinned" else ""}${if (task.minimized) " · hidden" else ""}") { focusTask(task) }
+        WorkspaceCommand(task.label, "Workspace ${if (task.workspace == 0) "scratchpad" else task.workspace.toString()}${if (task.pinned) " · pinned" else ""}${if (task.minimized) " · hidden" else ""}") {
+            focusTask(task)
+            WorkspaceState.requestHostedKeyboardFocus(task.id)
+        }
     })
 
     private fun handleOmarchyShortcut(shortcut: OmarchyShortcut) {
@@ -1470,7 +1525,6 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
         if (shortcut.command != OmarchyCommand.MENU) workspaceMenu?.dismiss()
         if (shortcut.command != OmarchyCommand.MENU && shortcut.command != OmarchyCommand.APPS && launcherActive) hideLauncher()
         val task = WorkspaceState.tasks.firstOrNull { it.id == WorkspaceState.focusedTaskId }
-        val geometry = WorkspaceState.windowBounds(workspaceSurface.width.coerceAtLeast(1), workspaceSurface.height.coerceAtLeast(1), dp(10), dp(10))
         when (shortcut.command) {
             OmarchyCommand.MENU -> if (workspaceMenu?.isShowing == true) workspaceMenu?.dismiss() else showWorkspaceMenu()
             OmarchyCommand.SEARCH -> showLauncher()
@@ -1481,13 +1535,15 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
             OmarchyCommand.CLOSE -> task?.let(::closeTask)
             OmarchyCommand.CLOSE_ALL -> confirmCloseAllTasks()
             OmarchyCommand.FULLSCREEN -> task?.let { WorkspaceState.setMode(it.id, if (it.mode == PresentationMode.FULLSCREEN) it.fullscreenReturnMode ?: PresentationMode.TABLET else PresentationMode.FULLSCREEN) }
-            OmarchyCommand.FLOAT -> task?.let { WorkspaceState.toggleFloating(it.id) }
-            OmarchyCommand.PIN -> task?.let { WorkspaceState.toggleFloating(it.id, pin = true) }
-            OmarchyCommand.SPLIT -> WorkspaceState.toggleSplit()
-            OmarchyCommand.FOCUS, OmarchyCommand.SWAP -> shortcut.direction?.let { direction ->
-                if (WorkspaceState.focusDirectional(direction, geometry, shortcut.command == OmarchyCommand.SWAP)) {
-                    desktopFocused = false
-                    if (shortcut.command == OmarchyCommand.FOCUS) warpCursorToFocusedWindow()
+            OmarchyCommand.FOCUS, OmarchyCommand.SWAP -> {
+                val delta = when (shortcut.direction) {
+                    WindowDirection.LEFT -> -1
+                    WindowDirection.RIGHT -> 1
+                    else -> 0
+                }
+                if (delta != 0) {
+                    if (shortcut.command == OmarchyCommand.SWAP) task?.let { WorkspaceState.move(it.id, delta) }
+                    else if (WorkspaceState.focusRelative(delta)) desktopFocused = false
                 }
             }
             OmarchyCommand.WORKSPACE -> { hideLauncher(); WorkspaceState.switchWorkspace(shortcut.argument) }
@@ -1500,22 +1556,10 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
             }
             OmarchyCommand.SCRATCHPAD -> WorkspaceState.toggleScratchpad()
             OmarchyCommand.MOVE_SCRATCHPAD -> task?.let { WorkspaceState.moveToWorkspace(it.id, 0, follow = false) }
-            OmarchyCommand.RESIZE -> WorkspaceState.resizeFocused(shortcut.horizontal, shortcut.argument.toFloat() /
-                (if (shortcut.horizontal) workspaceSurface.width else workspaceSurface.height).coerceAtLeast(1))
-            OmarchyCommand.GROUP -> task?.let { WorkspaceState.toggleGroup(it.id) }
-            OmarchyCommand.UNGROUP -> task?.let { WorkspaceState.toggleGroup(it.id, detach = true) }
             OmarchyCommand.GROUP_FOCUS -> WorkspaceState.focusGroup(if (shortcut.silent) 0 else shortcut.argument, if (shortcut.silent) shortcut.argument else null)
-            OmarchyCommand.GROUP_JOIN -> shortcut.direction?.let { WorkspaceState.joinDirectionalGroup(it, geometry) }
-            OmarchyCommand.MAXIMIZE -> task?.let { WorkspaceState.toggleMaximized(it.id) }
-            OmarchyCommand.PSEUDO -> task?.let { WorkspaceState.togglePseudo(it.id) }
-        }
-    }
-
-    private fun warpCursorToFocusedWindow() {
-        root.post {
-            val card = cards[WorkspaceState.focusedTaskId] ?: return@post
-            val bounds = Rect()
-            if (card.getGlobalVisibleRect(bounds)) WorkspaceCursor.moveTo(bounds.exactCenterX(), bounds.exactCenterY(), root.width.toFloat(), root.height.toFloat())
+            OmarchyCommand.FLOAT, OmarchyCommand.PIN, OmarchyCommand.SPLIT, OmarchyCommand.RESIZE,
+            OmarchyCommand.GROUP, OmarchyCommand.UNGROUP, OmarchyCommand.GROUP_JOIN,
+            OmarchyCommand.MAXIMIZE, OmarchyCommand.PSEUDO -> Unit
         }
     }
 
@@ -1523,60 +1567,6 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
         if (!::taskStrip.isInitialized) return emptyList()
         val parent = if (::fullscreenLayer.isInitialized && fullscreenLayer.visibility == View.VISIBLE) fullscreenLayer else taskStrip
         return (0 until parent.childCount).map(parent::getChildAt).sortedBy { it.z }.asReversed().filterIsInstance<BeastTaskCard>()
-    }
-
-    private fun handleWindowDrag(x: Int, y: Int, action: Int, button: Int): Boolean {
-        if (!::workspaceSurface.isInitialized || launcherActive || TransientPanelCoordinator.isActiveOnDisplay(display?.displayId ?: -1)) return false
-        val viewport = Rect()
-        if (!workspaceSurface.getGlobalVisibleRect(viewport) || viewport.width() <= 0 || viewport.height() <= 0) return false
-        if (action == MotionEvent.ACTION_DOWN) {
-            val card = visibleCardsTopFirst().firstOrNull { candidate -> val rect = Rect(); candidate.getGlobalVisibleRect(rect) && rect.contains(x, y) } ?: return false
-            if (!OmarchyShortcuts.superHeld && !card.isTitleHit(x, y) && !card.isResizeHit(x, y)) return false
-            val task = cards.entries.firstOrNull { it.value === card }?.key ?: return false
-            val rect = Rect(); card.getGlobalVisibleRect(rect)
-            val box = WindowBounds(rect.left - viewport.left, rect.top - viewport.top, rect.width(), rect.height())
-            val info = WorkspaceState.tasks.first { it.id == task }
-            val resize = button == MotionEvent.BUTTON_SECONDARY || card.isResizeHit(x, y)
-            val floating = info.floating || info.pinned || info.workspace == 0
-            val targets = if (!floating && !resize) visibleCardsTopFirst().mapNotNull { candidate ->
-                val id = cards.entries.firstOrNull { it.value === candidate }?.key ?: return@mapNotNull null
-                val other = WorkspaceState.tasks.firstOrNull { it.id == id } ?: return@mapNotNull null
-                if (id == task || other.floating || other.pinned || other.workspace == 0) return@mapNotNull null
-                val bounds = Rect()
-                if (candidate.getGlobalVisibleRect(bounds)) id to bounds else null
-            }.toMap() else emptyMap()
-            windowDrag = WindowDrag(task, resize, x, y, box, floating,
-                if (!floating && !resize) WorkspaceState.savedTileLayout() else null, targets)
-            WorkspaceState.focus(task)
-            return true
-        }
-        val drag = windowDrag ?: return false
-        if (action == MotionEvent.ACTION_MOVE) {
-            val dx = x - drag.x; val dy = y - drag.y; val box = drag.bounds
-            if (drag.resize && !drag.wasFloating) {
-                WorkspaceState.resizeFocused(true, dx.toFloat() / viewport.width(), persist = false)
-                WorkspaceState.resizeFocused(false, dy.toFloat() / viewport.height(), persist = false)
-                windowDrag = drag.copy(x = x, y = y)
-            } else if (drag.wasFloating || drag.detached || kotlin.math.abs(dx) + kotlin.math.abs(dy) > dp(8)) {
-                if (!drag.wasFloating && !drag.detached) windowDrag = drag.copy(detached = true)
-                WorkspaceState.floatingBounds(drag.id,
-                    (box.x + if (drag.resize) 0 else dx).toFloat() / viewport.width(),
-                    (box.y + if (drag.resize) 0 else dy).toFloat() / viewport.height(),
-                    (box.width + if (drag.resize) dx else 0).toFloat() / viewport.width(),
-                    (box.height + if (drag.resize) dy else 0).toFloat() / viewport.height(), persist = false)
-            }
-        }
-        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-            windowDrag = null
-            if (!drag.wasFloating && !drag.resize) {
-                val target = if (drag.detached && action == MotionEvent.ACTION_UP)
-                    drag.tileTargets.entries.firstOrNull { it.value.contains(x, y) }?.key else null
-                if (!drag.detached || action == MotionEvent.ACTION_CANCEL || target != null)
-                    WorkspaceState.finishTileDrag(drag.id, target, drag.savedLayout)
-                else WorkspaceState.commitGeometry()
-            } else WorkspaceState.commitGeometry(if (drag.resize && drag.wasFloating) drag.id else null)
-        }
-        return true
     }
 
     private fun launchRoleApp(role: String) {
@@ -1613,7 +1603,7 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
                 add(WorkspaceCommand("WIDGETS", "Add widgets from Omalauncher", run = ::showWidgetsPane))
                 add(WorkspaceCommand("THEMES", if (sharedDesktop) "Change the theme in Omalauncher on the phone" else "One palette for your home and workspace", enabled = !sharedDesktop) { setLauncherActive(true); omaDesktop?.themes() })
             }
-            add(WorkspaceCommand("SHOW ALL", "Restore windows in their existing order", WorkspaceState.tasks.isNotEmpty()) { showAllTasks() })
+            add(WorkspaceCommand("SHOW ALL", "Restore minimized windows on this workspace", WorkspaceState.showAllCandidates().isNotEmpty()) { showAllTasks() })
             add(WorkspaceCommand("MINIMIZE ALL", "Reveal your home without closing apps", WorkspaceState.tasks.isNotEmpty(), run = ::showOmaDesktop))
             add(WorkspaceCommand("CAPTURE", "Save the external workspace · protected content excluded") {
                 // The dialog fades out after dismiss(); capture the next settled desktop.
@@ -1622,7 +1612,7 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
             add(WorkspaceCommand("DISPLAY", "Resolution, scale and external display mode", run = ::showExternalDisplaySettings))
             add(WorkspaceCommand("SETTINGS", "Input, shortcuts and personalization", run = ::showInputSettings))
             add(WorkspaceCommand(if (sharedDesktop) "OMA: SHARED" else "OMA: LOCAL", "Omalauncher connection details", run = ::showCompanionStatus))
-            add(WorkspaceCommand("CLOSE ALL…", "Close Android tasks · confirmation required", WorkspaceState.tasks.isNotEmpty(), true) { confirmCloseAllTasks() })
+            add(WorkspaceCommand("CLOSE ALL…", "Close windows on this workspace · confirmation required", WorkspaceState.closeAllCandidates().isNotEmpty(), true) { confirmCloseAllTasks() })
         }
         showCommands("OMARCHY", "${InputSettings.theme.name} · workspace ${WorkspaceState.activeWorkspace} · Super+Space", commands)
     }
@@ -1648,10 +1638,17 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
             ::attachModalCursorOverlay) { dialog -> detachModalCursorOverlay(dialog); if (workspaceMenu === dialog) workspaceMenu = null }
     }
 
-    private fun confirmCloseAllTasks() = showCommands("CLOSE ALL WINDOWS?", "This removes tasks from Android Overview. Unsaved work may be lost.", listOf(
-        WorkspaceCommand("CANCEL", "Keep everything open") {},
-        WorkspaceCommand("CLOSE ALL WINDOWS", "Minimize instead if you only want to see home", destructive = true, run = ::closeAllTasks),
-    ))
+    private fun confirmCloseAllTasks() {
+        val workspace = WorkspaceState.activeWorkspace
+        val confirmed = WorkspaceState.closeAllCandidates().map { it.id }.toSet()
+        if (confirmed.isEmpty()) return
+        showCommands("CLOSE WORKSPACE $workspace WINDOWS?", "Phone apps, other workspaces and pinned windows stay open. Unsaved work may be lost.", listOf(
+            WorkspaceCommand("CANCEL", "Keep everything open") {},
+            WorkspaceCommand("CLOSE WORKSPACE WINDOWS", "Remove the confirmed desktop windows from Android Overview", destructive = true) {
+                if (WorkspaceState.activeWorkspace == workspace) closeAllTasks(confirmed)
+            },
+        ))
+    }
 
     private fun systemStatusText() = SimpleDateFormat("EEEE HH:mm", Locale.getDefault()).format(Date())
 
@@ -2180,34 +2177,13 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
         }
     }
 
-    private fun closeAllTasks() {
-        WorkspaceState.closeAllCandidates().forEach { task ->
-            AndroidTaskSynchronizer.closeTask(task) { }
+    private fun closeAllTasks(confirmed: Set<Long>) {
+        WorkspaceState.closeAllCandidates().filter { it.id in confirmed }.forEach { task ->
+            AndroidTaskSynchronizer.closeTask(task, hostedOnly = true) { }
         }
     }
 
-    private fun showAllTasks() {
-        root.removeCallbacks(showAllTimeout)
-        pendingShowAllTaskIds.clear()
-        WorkspaceState.tasks.asSequence()
-            .filter { it.placement == TaskPlacement.PHONE && it.supportsMultiWindow }
-            .mapTo(pendingShowAllTaskIds, BeastTask::id)
-        WorkspaceState.showAll()
-        if (pendingShowAllTaskIds.isNotEmpty()) {
-            root.postDelayed(showAllTimeout, SHOW_ALL_BATCH_TIMEOUT_MS)
-        }
-    }
-
-    private fun onShowAllTaskHosted(taskId: Long) {
-        if (!pendingShowAllTaskIds.remove(taskId) || pendingShowAllTaskIds.isNotEmpty()) return
-        root.removeCallbacks(showAllTimeout)
-        finishShowAllBatch()
-    }
-
-    private fun finishShowAllBatch() {
-        pendingShowAllTaskIds.clear()
-        MainActivity.restorePhoneUiAfterExternalTaskBatch()
-    }
+    private fun showAllTasks() = WorkspaceState.showAll()
 
     private fun captureFullDisplay() {
         requestScreenshot(BeastScreenshotController.ScreenshotTarget.FULL_DISPLAY)
@@ -2279,6 +2255,7 @@ class BeastActivity : AppCompatActivity(), DisplayManager.DisplayListener, Beast
 internal class BeastCursorOverlay(
     context: android.content.Context,
     private val displayCoordinates: Boolean = false,
+    private val reportsLaserPresentation: Boolean = false,
     private val displayIdProvider: () -> Int = { Display.DEFAULT_DISPLAY },
 ) : View(context) {
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -2293,6 +2270,7 @@ internal class BeastCursorOverlay(
         strokeCap = Paint.Cap.ROUND
     }
     private val pointer = Path()
+    private val laserPaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
     init {
         isClickable = false
@@ -2316,6 +2294,19 @@ internal class BeastCursorOverlay(
             x = state.xFraction * width
             y = state.yFraction * height
         }
+        if (state.laser) {
+            val dp = resources.displayMetrics.density
+            laserPaint.color = Color.argb(45, 255, 38, 55)
+            canvas.drawCircle(x, y, 12f * dp, laserPaint)
+            laserPaint.color = Color.argb(106, 255, 46, 61)
+            canvas.drawCircle(x, y, 7f * dp, laserPaint)
+            laserPaint.color = Color.rgb(255, 42, 61)
+            canvas.drawCircle(x, y, 4f * dp, laserPaint)
+            laserPaint.color = Color.rgb(255, 239, 239)
+            canvas.drawCircle(x, y, 1.6f * dp, laserPaint)
+            if (reportsLaserPresentation) WorkspaceCursor.recordLaserDraw(displayIdProvider(), state)
+            return
+        }
         // Neutral, compact workstation pointer. Keep the hotspot at the exact
         // tip and draw from normalized geometry so the silhouette stays clean
         // at every display density without a bitmap halo.
@@ -2329,6 +2320,8 @@ internal class BeastCursorOverlay(
         pointer.lineTo(x + size * .46f, y + size * .61f)
         pointer.lineTo(x + size * .82f, y + size * .61f)
         pointer.close()
+        fill.alpha = (255 * state.alpha).roundToInt()
+        stroke.alpha = (255 * state.alpha).roundToInt()
         canvas.drawPath(pointer, fill)
         canvas.drawPath(pointer, stroke)
     }
@@ -2344,6 +2337,7 @@ internal class BeastTaskCard(
     var onMode: (() -> Unit)? = null
     var onFullscreen: (() -> Unit)? = null
     var onMinimize: (() -> Unit)? = null
+    var onProtectedContent: (() -> Unit)? = null
     var onCaptureApp: (() -> Unit)? = null
     var onWindowMenu: (() -> Unit)? = null
     var onDisplayReady: ((Int) -> Unit)? = null
@@ -2363,14 +2357,6 @@ internal class BeastTaskCard(
     private lateinit var backButton: TextView
     private lateinit var windowMenuButton: TextView
     private val surface = TaskSurfaceView(context)
-    private val resizeHandle = TextView(context).apply {
-        text = "◢"
-        gravity = Gravity.CENTER
-        typeface = Typeface.MONOSPACE
-        contentDescription = "Drag to resize window"
-        tooltipText = contentDescription
-        visibility = View.GONE
-    }
     private val fullscreenExit = TextView(context)
     private val controls = mutableListOf<TextView>()
     private val controlBaseWidths = mutableMapOf<TextView, Int>()
@@ -2378,6 +2364,7 @@ internal class BeastTaskCard(
     private var boundTask: BeastTask? = null
     private var focused = false
     private var fullscreen = false
+    private var framedDensityHeight: Float? = null
     var omarchyChrome = false
         set(value) {
             if (field == value) return
@@ -2418,13 +2405,16 @@ internal class BeastTaskCard(
             field = value
             updateAppDensityForRenderedHeight()
         }
-    var renderedVerticalScale = 1f
-        set(value) {
-            val next = value.coerceIn(.1f, 1f)
-            if (kotlin.math.abs(field - next) < .001f) return
-            field = next
-            updateAppDensityForRenderedHeight()
-        }
+    private var renderedVerticalScale = 1f
+    private var externalDensityHeight: Float? = null
+
+    fun updateDensityGeometry(verticalScale: Float, referenceHeight: Float?) {
+        val scale = verticalScale.coerceIn(.1f, 1f)
+        if (kotlin.math.abs(renderedVerticalScale - scale) < .001f && externalDensityHeight == referenceHeight) return
+        renderedVerticalScale = scale
+        externalDensityHeight = referenceHeight
+        updateAppDensityForRenderedHeight()
+    }
 
     init {
         isClickable = true
@@ -2441,7 +2431,10 @@ internal class BeastTaskCard(
         }
         surface.onTaskHosted = { onTaskHosted?.invoke() }
         surface.onRestoreFailed = { result -> onRestoreFailed?.invoke(result) }
-        surface.onAvailabilityChanged = { updateCaptureAvailability() }
+        surface.onAvailabilityChanged = {
+            updateCaptureAvailability()
+            if (hasProtectedContent()) onProtectedContent?.invoke()
+        }
         surface.onKeyboardRoutingUnavailable = {
             boundTask?.let { task -> bind(task, false) }
         }
@@ -2552,21 +2545,19 @@ internal class BeastTaskCard(
         column.addView(groupBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(22)))
         column.addView(surface, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         addView(column, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        resizeHandle.setTextColor(InputSettings.accentColor)
-        resizeHandle.setBackgroundColor(InputSettings.theme.background)
-        addView(resizeHandle, LayoutParams(dp(32), dp(32), Gravity.END or Gravity.BOTTOM))
-        fullscreenExit.text = "EXIT  T"
+        fullscreenExit.text = "Exit fullscreen"
         fullscreenExit.contentDescription = "Exit fullscreen and restore previous width"
         fullscreenExit.tooltipText = fullscreenExit.contentDescription
         fullscreenExit.gravity = Gravity.CENTER
         fullscreenExit.typeface = Typeface.MONOSPACE
         fullscreenExit.textSize = 12f * fontScale
-        fullscreenExit.setTextColor(InputSettings.accentColor)
+        fullscreenExit.setTextColor(InputSettings.theme.brightForeground)
         fullscreenExit.setBackgroundColor(Color.argb(190, Color.red(InputSettings.theme.darkerBackground), Color.green(InputSettings.theme.darkerBackground), Color.blue(InputSettings.theme.darkerBackground)))
         fullscreenExit.visibility = View.GONE
         fullscreenExit.setOnClickListener { controlDebouncer.submit { onFullscreen?.invoke() } }
         fullscreenExit.installBeastHover { InputSettings.accentColor }
-        addView(fullscreenExit, LayoutParams(dp(96), dp(36), Gravity.TOP or Gravity.END))
+        fullscreenExit.setSingleLine(true)
+        addView(fullscreenExit, LayoutParams(dp(146), dp(40), Gravity.TOP or Gravity.END))
         applyUiScale()
         applyFontScale()
     }
@@ -2574,7 +2565,6 @@ internal class BeastTaskCard(
     fun bind(task: BeastTask, focused: Boolean) {
         boundTask = task
         this.focused = focused
-        resizeHandle.visibility = if (!fullscreen && (task.floating || task.pinned || task.workspace == 0)) View.VISIBLE else View.GONE
         val members = if (task.group == null) emptyList() else WorkspaceState.tasks.filter { it.group == task.group }
         groupBar.visibility = if (omarchyChrome && !fullscreen && members.isNotEmpty()) View.VISIBLE else View.GONE
         val groupKey = "${members.map { it.id to it.label }}:${task.id}:$focused:$fontScale:${InputSettings.theme.id}"
@@ -2614,7 +2604,6 @@ internal class BeastTaskCard(
         appLabel.tooltipText = appLabel.text
         appLabel.setTextColor(if (focused) InputSettings.theme.brightForeground else InputSettings.theme.foreground)
         modeButton.tooltipText = "${task.mode.name.lowercase()} width · click to switch"
-        fullscreenExit.text = "EXIT  ${task.fullscreenReturnMode?.marker ?: PresentationMode.TABLET.marker}"
         fullscreenExit.contentDescription = "Exit fullscreen to ${task.fullscreenReturnMode?.name?.lowercase() ?: "tablet"} width"
         applyWindowBorder()
         updateCaptureAvailability()
@@ -2623,9 +2612,7 @@ internal class BeastTaskCard(
 
     fun refreshAccent() {
         modeButton.setTextColor(InputSettings.accentColor)
-        fullscreenExit.setTextColor(InputSettings.accentColor)
-        resizeHandle.setTextColor(InputSettings.accentColor)
-        resizeHandle.setBackgroundColor(InputSettings.theme.background)
+        fullscreenExit.setTextColor(InputSettings.theme.brightForeground)
         chrome.setBackgroundColor(InputSettings.theme.background)
         appLabel.setTextColor(if (focused) InputSettings.theme.brightForeground else InputSettings.theme.foreground)
         controls.forEach { it.setTextColor(if (it.text == "×") InputSettings.theme.danger else InputSettings.theme.foreground) }
@@ -2634,19 +2621,11 @@ internal class BeastTaskCard(
     }
 
     /** The title is a drag handle; toolbar buttons remain ordinary click targets. */
-    internal fun isTitleHit(x: Int, y: Int): Boolean = chrome.visibility == View.VISIBLE &&
-        Rect().let { bounds -> noteNavigation.getGlobalVisibleRect(bounds) && bounds.contains(x, y) }
-
-    internal fun isResizeHit(x: Int, y: Int): Boolean = resizeHandle.visibility == View.VISIBLE &&
-        Rect().let { bounds -> resizeHandle.getGlobalVisibleRect(bounds) && bounds.contains(x, y) }
-
     fun setFullscreen(fullscreen: Boolean) {
         this.fullscreen = fullscreen
         chrome.visibility = if (fullscreen) View.GONE else View.VISIBLE
         groupBar.visibility = if (!fullscreen && omarchyChrome && boundTask?.group != null) View.VISIBLE else View.GONE
         fullscreenExit.visibility = if (fullscreen) View.VISIBLE else View.GONE
-        resizeHandle.visibility = if (!fullscreen && boundTask?.let { it.floating || it.pinned || it.workspace == 0 } == true)
-            View.VISIBLE else View.GONE
         applyWindowBorder()
     }
 
@@ -2667,10 +2646,14 @@ internal class BeastTaskCard(
         if (surface.height <= 0) return
         val configuration = phoneAppConfiguration
         val renderedHeight = surface.height * renderedVerticalScale
+        if (!fullscreen) framedDensityHeight = renderedHeight
+        // True size changes let the app reflow. Changing DPI just for fullscreen can
+        // recreate the hosted activity and discard transient state such as playback.
+        val densityHeight = externalDensityHeight ?: if (fullscreen) framedDensityHeight ?: renderedHeight else renderedHeight
         appDensityDpi = HostedAppDensity.supersampledDensity(
             HostedAppDensity.calculate(
                 configuration.densityDpi,
-                renderedHeight,
+                densityHeight,
                 configuration.windowHeightPx,
             ),
             configuration.supersampling,
@@ -2687,12 +2670,13 @@ internal class BeastTaskCard(
     fun sendNativeKey(event: KeyEvent) = surface.sendNativeKey(event)
     fun captureBitmap() = surface.captureBitmap()
     fun canCapture() = surface.canCapture()
+    fun hasProtectedContent() = surface.hasProtectedContent()
     fun fullscreenExitControl(): TextView = fullscreenExit
     fun restoreFocus() = surface.requestFocus()
     fun refreshAfterHostResume() = surface.refreshAfterHostResume()
     fun retryImeRouting() = surface.retryImeRouting()
-    fun routeScrollAt(globalX: Int, globalY: Int, amount: Float) =
-        surface.routeScrollAt(globalX, globalY, amount)
+    fun routeScrollAt(globalX: Int, globalY: Int, amount: Float, horizontal: Float) =
+        surface.routeScrollAt(globalX, globalY, amount, horizontal)
     fun routePinchAt(globalX: Int, globalY: Int, scale: Float) =
         surface.routePinchAt(globalX, globalY, scale)
     fun routeClickAt(globalX: Int, globalY: Int, button: Int) =
@@ -2779,14 +2763,9 @@ internal class BeastTaskCard(
         }
         updateNavigationVisibility(force = true)
         fullscreenExit.layoutParams?.let {
-            it.width = decoratorDp(96)
-            it.height = decoratorDp(36)
+            it.width = decoratorDp(146)
+            it.height = decoratorDp(40)
             fullscreenExit.layoutParams = it
-        }
-        resizeHandle.layoutParams?.let {
-            it.width = decoratorDp(32)
-            it.height = decoratorDp(32)
-            resizeHandle.layoutParams = it
         }
     }
 
@@ -2819,9 +2798,9 @@ internal class BeastTaskCard(
 
     private fun applyFontScale() {
         val textScale = decoratorTextScale()
-        appLabel.textSize = 11f * textScale
+        appLabel.textSize = 13f * textScale
         modeButton.textSize = 12f * textScale
-        fullscreenExit.textSize = 12f * textScale
+        fullscreenExit.textSize = 14f * textScale
         controls.forEach { it.textSize = 12f * textScale }
     }
 

@@ -149,7 +149,9 @@ class ExternalOmaDesktopAndroidTest {
         try { block(this) } finally { recycle() }
     }
 
-    @Test fun previewProviderOpensAndDismissesStockHomeMenu() {
+    @Test fun previewProviderOpensAndDismissesStockHomeMenu() = verifyHomeCommands(true)
+    @Test fun bridgePreviewHostFallbackOpensProviderPanes() = verifyHomeCommands(false)
+    private fun verifyHomeCommands(stockHome: Boolean) {
         val context = instrumentation.targetContext
         assertTrue("Install the bridge provider fixture", "dev.omalauncher.bridgepreview" in ExternalOmaDesktop.available(context))
         instrumentation.uiAutomation.adoptShellPermissionIdentity()
@@ -212,17 +214,53 @@ class ExternalOmaDesktopAndroidTest {
                         } else false
                     }
                 }
-                ui { assertTrue("The preview provider exposes its stock home menu", desktop.homeMenu()) }
-                await("home-menu action opens the provider menu") { desktop.details.getBoolean("homeMenuOpen") }
-                ui { desktop.dismissPanels() }
-                await("dismiss closes the provider home menu") { !desktop.details.getBoolean("homeMenuOpen") }
-                ui { desktop.apps() }
-                await("stock app panel opens") { desktop.details.getBoolean("overlay") }
-                ui { desktop.search("settings", false) }
-                await("stock search receives external query") { desktop.details.getString("query") == "settings" }
-                ui { desktop.dismissPanels() }
-                await("stock app panel closes") { !desktop.details.getBoolean("overlay") }
-                ui { desktop.widgets() }
+                if (stockHome) {
+                    ui { assertTrue("The preview provider exposes its stock home menu", desktop.homeMenu()) }
+                    await("home-menu action opens the provider menu") { desktop.details.getBoolean("homeMenuOpen") }
+                    ui { desktop.dismissPanels() }
+                    await("dismiss closes the provider home menu") { !desktop.details.getBoolean("homeMenuOpen") }
+                    ui { desktop.apps() }
+                    await("stock app panel opens") { desktop.details.getBoolean("overlay") }
+                    ui { desktop.search("settings", false) }
+                    await("stock search receives external query") { desktop.details.getString("query") == "settings" }
+                    ui { desktop.dismissPanels() }
+                    await("stock app panel closes") { !desktop.details.getBoolean("overlay") }
+                    ui { desktop.widgets() }
+                } else {
+                    // The paired Bridge Preview advertises pane actions but not home_menu.
+                    // Verify the actual host commands instead of faking provider support.
+                    fun openHostCommand(title: String) {
+                        ui {
+                            assertFalse("This fixture must exercise host fallback", desktop.homeMenu())
+                            BeastActivity::class.java.getDeclaredMethod("showHomeMenu").apply {
+                                isAccessible = true
+                            }.invoke(activity)
+                        }
+                        await("visible host menu") {
+                            (field(activity, "workspaceMenu") as? android.app.Dialog)?.isShowing == true
+                        }
+                        ui {
+                            val dialog = field(activity, "workspaceMenu") as android.app.Dialog
+                            fun command(view: View): View? {
+                                if (view.contentDescription?.toString()?.startsWith("$title. ") == true) return view
+                                if (view is ViewGroup) for (i in 0 until view.childCount) {
+                                    val found = command(view.getChildAt(i))
+                                    if (found != null) return found
+                                }
+                                return null
+                            }
+                            val button = checkNotNull(command(checkNotNull(dialog.window).decorView))
+                            assertTrue(button.isShown && button.isEnabled && button.performClick())
+                        }
+                    }
+                    openHostCommand("APPLICATIONS")
+                    await("host action opens provider apps") { desktop.details.getBoolean("overlay") }
+                    ui { desktop.search("settings", false) }
+                    await("stock search receives external query") { desktop.details.getString("query") == "settings" }
+                    ui { desktop.dismissPanels() }
+                    await("stock app panel closes") { !desktop.details.getBoolean("overlay") }
+                    openHostCommand("WIDGET STORE")
+                }
                 await("stock widget store opens") { desktop.details.getBoolean("overlay") }
                 ui { desktop.dismissPanels() }
                 await("stock widget store closes") { !desktop.details.getBoolean("overlay") }

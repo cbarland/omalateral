@@ -27,7 +27,7 @@ import java.util.concurrent.TimeUnit
 
 /** Captures the actual external window, without the emulator's translucent overlay display. */
 class OmaDesktopAndroidTest {
-    @Test fun topBarUsesOmaPanesAndHomeLongClickUsesStockMenu() {
+    @Test fun workspaceMenuUsesOmaPanesAndHomeLongClickUsesStockMenu() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val display = checkNotNull(BeastActivity.findExternalDisplay(context))
         val previousWorkspace = WorkspaceState.activeWorkspace
@@ -45,24 +45,29 @@ class OmaDesktopAndroidTest {
                 field<OmaDesktop>(activity, "omaDesktop"), "state")
             fun click(activity: BeastActivity, label: String) {
                 val toolbar = field<View>(activity, "toolbar")
-                assertTrue(checkNotNull(findDescription(toolbar, label)).performClick())
+                assertTrue(findDescription(toolbar, "Applications ") == null)
+                assertTrue(findDescription(toolbar, "Omalauncher widgets") == null)
+                assertTrue(findDescription(toolbar, "Search apps or ask") == null)
+                assertTrue(checkNotNull(findDescription(toolbar, "Omarchy menu")).performClick())
+                val menu = field<android.app.Dialog>(activity, "workspaceMenu")
+                assertTrue(checkNotNull(findDescription(checkNotNull(menu.window).decorView, "$label. ")).performClick())
             }
             try {
                 scenario.onActivity { activity ->
                     WorkspaceState.switchWorkspace(emptyWorkspace)
-                    click(activity, "Applications · Super+D")
+                    click(activity, "APPLICATIONS")
                 }
                 Thread.sleep(600)
                 scenario.onActivity { activity ->
                     assertTrue("Oma app drawer opens", state(activity).drawer.value > .01f)
                     activity.javaClass.getDeclaredMethod("hideLauncher").apply { isAccessible = true }.invoke(activity)
-                    click(activity, "Omalauncher widgets")
+                    click(activity, "WIDGETS")
                     assertTrue("Oma widget pane opens", state(activity).storeOpen)
                 }
                 Thread.sleep(BeastControlDebouncer.DEBOUNCE_MS + 100)
                 scenario.onActivity { activity ->
                     activity.javaClass.getDeclaredMethod("hideLauncher").apply { isAccessible = true }.invoke(activity)
-                    click(activity, "Search apps or ask an agent · Super+A")
+                    click(activity, "SEARCH / AGENT")
                     assertTrue("Search starts the phone keyboard session", LauncherSearchSession.active)
                     assertTrue("Prompt temporarily replaces the top-bar clock",
                         field<android.widget.TextView>(activity, "systemStatus").text.startsWith("⌕"))
@@ -209,7 +214,7 @@ class OmaDesktopAndroidTest {
     }
 
     private fun findDescription(root: View, text: String): View? {
-        if (root.contentDescription == text) return root
+        if (root.contentDescription?.startsWith(text) == true) return root
         if (root is ViewGroup) for (i in 0 until root.childCount)
             findDescription(root.getChildAt(i), text)?.let { return it }
         return null

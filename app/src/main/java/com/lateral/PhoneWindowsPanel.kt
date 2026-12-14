@@ -104,7 +104,7 @@ object PhoneWindowsPanel {
                             render()
                         } else {
                             selected = window.id
-                            WorkspaceState.focus(window.id)
+                            WorkspaceState.focusForKeyboard(window.id)
                         }
                     }))
                 }

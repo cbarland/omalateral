@@ -112,6 +112,7 @@ class TaskSurfaceView @JvmOverloads constructor(
             primaryMouseStreamed = false
             routedPrimaryTouch = false
             routedSecondaryClick = false
+            routedLaserGeometry = null
             editorProbeGeneration++
             mainHandler.removeCallbacksAndMessages(null)
             staleId?.let(HostedTextInputSession::close)
@@ -143,6 +144,9 @@ class TaskSurfaceView @JvmOverloads constructor(
     private var primaryMouseX = 0
     private var primaryMouseY = 0
     private var routedPrimaryTouch = false
+    private data class LaserGeometry(val id: Int, val generation: Long, val width: Int, val height: Int,
+        val hostedWidth: Int, val hostedHeight: Int, val transform: Matrix, val fit: ProtectedTileFit?)
+    private var routedLaserGeometry: LaserGeometry? = null
     private var routedSecondaryClick = false
     private var routedPointerX = 0
     private var routedPointerY = 0
@@ -203,6 +207,7 @@ class TaskSurfaceView @JvmOverloads constructor(
     }
 
     override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
+        if (routedLaserGeometry != null) cancelRoutedPointer()
         surfaceGeneration++
         renderedGeneration = -1
         onAvailabilityChanged?.invoke(false)
@@ -302,15 +307,18 @@ class TaskSurfaceView @JvmOverloads constructor(
         return runCatching { textureView.getBitmap() }.getOrNull()
     }
 
+    internal fun hasProtectedContent() = protectedTile.protectedContent
+
     fun canCapture(): Boolean = !protectedTile.protectedContent && isAvailable && displayId != null && width > 0 && height > 0
 
     /** Routes a wheel frame directly to this app's virtual display when the cursor is over it. */
-    fun routeScrollAt(globalX: Int, globalY: Int, amount: Float): Boolean {
+    fun routeScrollAt(globalX: Int, globalY: Int, amount: Float, horizontal: Float = 0f): Boolean {
         val id = displayId ?: return false
         val local = localPointForGlobal(globalX, globalY) ?: return false
         onInteraction?.invoke()
         PrivilegedService.scrollOnDisplayImmediate(
             id, local.first, local.second, amount * InputSettings.scrollSensitivity,
+            horizontal * InputSettings.scrollSensitivity,
         )
         return true
     }
@@ -356,6 +364,12 @@ class TaskSurfaceView @JvmOverloads constructor(
         buttonState: Int,
     ): Boolean {
         val id = displayId ?: return routedPrimaryTouch || routedSecondaryClick
+        val laser = routedLaserGeometry
+        if (action != MotionEvent.ACTION_DOWN && laser != null &&
+            (!isShown || !isAvailable || laser != laserGeometry(id))) {
+            cancelRoutedPointer()
+            return true
+        }
         val local = localPointForGlobal(
             globalX,
             globalY,
@@ -373,6 +387,7 @@ class TaskSurfaceView @JvmOverloads constructor(
                     MotionEvent.BUTTON_PRIMARY -> {
                         routedPrimaryTouch = true
                         routedSecondaryClick = false
+                        routedLaserGeometry = if (com.lateral.WorkspaceCursor.position().laser) laserGeometry(id) else null
                         PrivilegedService.injectTouch(
                             id, routedPointerX, routedPointerY, MotionEvent.ACTION_DOWN,
                         )
@@ -407,6 +422,7 @@ class TaskSurfaceView @JvmOverloads constructor(
                 }
                 routedPrimaryTouch = false
                 routedSecondaryClick = false
+                routedLaserGeometry = null
                 return true
             }
             MotionEvent.ACTION_CANCEL -> {
@@ -417,8 +433,15 @@ class TaskSurfaceView @JvmOverloads constructor(
         return false
     }
 
+    private fun laserGeometry(id: Int) = LaserGeometry(id, PrivilegedService.helperGeneration, width, height,
+        hostedWidth(), hostedHeight(), Matrix().also(::transformMatrixToGlobal), protectedFit())
+
     fun cancelRoutedPointer() {
-        val id = displayId
+        val laser = routedLaserGeometry
+        val id = if (laser == null) displayId else laser.id.takeIf {
+            laser.generation == PrivilegedService.helperGeneration
+        }
+        routedLaserGeometry = null
         if (id != null && routedPrimaryTouch) {
             PrivilegedService.injectTouch(
                 id, routedPointerX, routedPointerY, MotionEvent.ACTION_CANCEL,
@@ -434,26 +457,11 @@ class TaskSurfaceView @JvmOverloads constructor(
         requireInside: Boolean = true,
     ): Pair<Int, Int>? {
         if (!isShown || !isAvailable || width <= 0 || height <= 0) return null
-        val visible = Rect()
-        if (!getGlobalVisibleRect(visible) || visible.width() <= 0 || visible.height() <= 0 ||
-            (requireInside && !visible.contains(globalX, globalY))
-        ) return null
+        val point = hostedWindowLocalPoint(globalX, globalY, requireInside) ?: return null
         if (protectedTile.protectedContent) {
-            val toGlobal = Matrix()
-            val toLocal = Matrix()
-            transformMatrixToGlobal(toGlobal)
-            if (!toGlobal.invert(toLocal)) return null
-            val point = floatArrayOf(globalX.toFloat(), globalY.toFloat())
-            toLocal.mapPoints(point)
             return protectedFit()?.sourcePoint(point[0], point[1], clampOutside = !requireInside)
         }
-        val targetWidth = hostedWidth()
-        val targetHeight = hostedHeight()
-        val x = ((globalX - visible.left).toFloat() / visible.width() * targetWidth)
-            .toInt().coerceIn(0, targetWidth - 1)
-        val y = ((globalY - visible.top).toFloat() / visible.height() * targetHeight)
-            .toInt().coerceIn(0, targetHeight - 1)
-        return x to y
+        return renderPoint(point[0], point[1])
     }
 
     private fun adjustPinchScale(scale: Float): Float =
@@ -686,8 +694,8 @@ class TaskSurfaceView @JvmOverloads constructor(
                             // A tap crosses the physical Beast display and this hosted
                             // virtual display. Pair the final DOWN/UP in one helper call.
                             PrivilegedService.clickTouch(id, point.first, point.second)
-                            scheduleEditorProbe(id)
                         }
+                        scheduleEditorProbe(id)
                         primaryMouseDown = false
                         primaryMouseStreamed = false
                     }
@@ -781,6 +789,7 @@ class TaskSurfaceView @JvmOverloads constructor(
                 point.first,
                 point.second,
                 event.getAxisValue(MotionEvent.AXIS_VSCROLL) * InputSettings.scrollSensitivity,
+                event.getAxisValue(MotionEvent.AXIS_HSCROLL) * InputSettings.scrollSensitivity,
             )
             return true
         }
@@ -829,6 +838,7 @@ class TaskSurfaceView @JvmOverloads constructor(
 
     fun retainForReattach() {
         if (released) return
+        if (routedLaserGeometry != null) cancelRoutedPointer()
         released = true
         PrivilegedService.removeListener(helperListener)
         mainHandler.removeCallbacksAndMessages(null)

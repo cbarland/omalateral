@@ -1,7 +1,6 @@
 package com.lateral
 
 import android.content.Context
-import android.graphics.Color
 import android.widget.*
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -18,7 +17,7 @@ internal class DisplayProfileControls(context: Context) : LinearLayout(context) 
         removeAllViews()
         val profile = DisplayPreferences.load(context, next)
         fun label(text: String) = TextView(context).apply {
-            this.text = text; setTextColor(Color.rgb(210, 220, 218)); textSize = 14f
+            this.text = text; textSize = 14f
         }
         addView(label("WORKSPACE PREFERENCES\n${next.label}"))
         addView(label("Saved for this display and resolution. Ratios are width:height."))
@@ -65,8 +64,11 @@ internal class DisplayProfileControls(context: Context) : LinearLayout(context) 
                 })
             })
         }
+        addView(label("Sharpness changes render resolution, not intended text size."))
         slider("Supersampling", profile.supersampling, 1f, 2f, .05f) { p, v -> p.copy(supersampling = v) }
+        addView(label("Shell & launcher size changes workspace controls."))
         slider("UI + text scale", profile.uiScale, .85f, if (next.key.width >= 3000) 5f else 2f, .05f) { p, v -> p.copy(uiScale = v) }
+        addView(label("Hosted app size changes text size and how much content fits."))
         slider("Hosted app scale", profile.hostedScale, .6f, 5f, .05f) { p, v -> p.copy(hostedScale = v) }
     }
 }

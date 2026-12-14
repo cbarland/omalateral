@@ -1,3 +1,3 @@
 package com.lateral.privileged
 
-internal object PrivilegedProtocol { const val VERSION = 3 }
+internal object PrivilegedProtocol { const val VERSION = 6 }

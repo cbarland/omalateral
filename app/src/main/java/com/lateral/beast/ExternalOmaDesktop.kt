@@ -402,11 +402,23 @@ internal class ExternalOmaDesktop private constructor(
         override fun run() {
             val session = remote ?: return
             if (closed) return
+            var recoveryEpoch: Long? = null
+            val timeout = Runnable {
+                if (!closed && remote === session) {
+                    fallback("Omalauncher stopped responding; using the local desktop")
+                    recoveryEpoch = connectionEpoch
+                }
+            }
             try {
                 statusWorker.execute {
                     val result = runCatching { session.describe() }
                     handler.post {
-                        if (closed || remote !== session) return@post
+                        handler.removeCallbacks(timeout)
+                        if (closed) return@post
+                        if (remote !== session) {
+                            if (result.isSuccess && connectionEpoch == recoveryEpoch) refresh()
+                            return@post
+                        }
                         result.onFailure { fallback("Omalauncher session ended: ${it.message}") }
                             .getOrNull()?.let { info ->
                                 if (info.getString("sessionId") == sessionId) {
@@ -424,6 +436,7 @@ internal class ExternalOmaDesktop private constructor(
                         if (!closed && remote === session) handler.postDelayed(this, 300)
                     }
                 }
+                handler.postDelayed(timeout, 3_000)
             } catch (_: RejectedExecutionException) {
                 // The activity has closed while a poll was queued.
             }

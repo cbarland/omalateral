@@ -13,6 +13,8 @@ import kotlin.math.abs
 import kotlin.math.sqrt
 
 sealed class TrackpadEvent {
+    /** Raw contact keeps the cursor visible even before gesture slop is crossed. */
+    data class Contact(val active: Boolean) : TrackpadEvent()
 
     data class Move(
         val dx: Float,
@@ -46,6 +48,7 @@ class TrackpadView(
 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
+    private var contactActive = false
     private var lastX = 0f
     private var lastY = 0f
 
@@ -178,6 +181,8 @@ class TrackpadView(
         if (!isEnabled)
             return true
 
+        contactActive = event.actionMasked != MotionEvent.ACTION_UP && event.actionMasked != MotionEvent.ACTION_CANCEL
+        onMouseEvent?.invoke(TrackpadEvent.Contact(contactActive))
         when (event.actionMasked) {
 
             MotionEvent.ACTION_DOWN -> {
@@ -495,6 +500,8 @@ class TrackpadView(
         removeCallbacks(rightClickRunnable)
         removeCallbacks(tapSequenceExpiry)
         if (dragging) onMouseEvent?.invoke(TrackpadEvent.LeftUp)
+        if (contactActive) onMouseEvent?.invoke(TrackpadEvent.Contact(false))
+        contactActive = false
         dragging = false
         secondTapCandidate = false
         rightClickConsumed = false

@@ -21,7 +21,7 @@ internal class DesktopWindows(private val displayId: () -> Int) {
 
     fun attach(view: View, dismiss: () -> Unit): () -> Unit {
         val root = view as? ViewGroup ?: return {}
-        val cursor = BeastCursorOverlay(root.context, true, displayId)
+        val cursor = BeastCursorOverlay(root.context, displayCoordinates = true, displayIdProvider = displayId)
         val layout = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             cursor.layout(0, 0, root.width, root.height)
         }

@@ -10,6 +10,7 @@ import android.provider.Settings
 import android.view.Display
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -21,6 +22,8 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.core.view.WindowInsetsCompat
 import com.lateral.privileged.PairingNotifier
 import com.lateral.privileged.PrivilegedService
@@ -84,10 +87,27 @@ class MainActivity : AppCompatActivity(), DisplayManager.DisplayListener {
     private lateinit var embeddedKeyboardContainer: LinearLayout
     private lateinit var embeddedKeyboardStatus: TextView
     private lateinit var phoneRoot: LinearLayout
+    private lateinit var phonePowerSavingLayout: PhonePowerSavingLayout
+    private lateinit var powerSavingCommand: TextView
+    private var phonePowerSavingEnabled = false
+    private var phoneBlackedOut = false
+    private var systemImeVisible = false
+    private var brightnessBeforeBlackout = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+    private var visibleSystemBarsBeforeBlackout = 0
+    private var systemBarsBehaviorBeforeBlackout = 0
     private lateinit var connectionText: TextView
     private lateinit var currentAppText: TextView
     private lateinit var inputDebugText: TextView
     private lateinit var trackpad: TrackpadView
+    private lateinit var gyroModeCommand: TextView
+    private lateinit var trackpadModeCommand: TextView
+    private lateinit var gyroRecenterCommand: TextView
+    private lateinit var gyroTapPad: TextView
+    private var gyroSelected = false
+    private var gyroFinger = MotionEvent.INVALID_POINTER_ID
+    private val gyroPointer by lazy {
+        GyroPointer(this, { display?.rotation ?: 0 }, inputController::aimLaser, ::updatePhonePowerSaving)
+    }
     private lateinit var workspaceNavigator: WorkspaceNavigatorView
     private lateinit var phoneTaskbarContainer: LinearLayout
     private val accentCommandViews = mutableListOf<TextView>()
@@ -204,9 +224,7 @@ class MainActivity : AppCompatActivity(), DisplayManager.DisplayListener {
     private var recoveredKeyboardHelperGeneration = -1L
     private val privilegedStateListener: () -> Unit = {
         runOnUiThread {
-            if (::inputDebugText.isInitialized) {
-                inputDebugText.text = privilegedStatusText()
-            }
+            updateInputHint()
             if (PrivilegedService.state == PrivilegedService.State.READY) {
                 if (::hostedKeyboardController.isInitialized && recoveredKeyboardHelperGeneration != PrivilegedService.helperGeneration) {
                     recoveredKeyboardHelperGeneration = PrivilegedService.helperGeneration
@@ -224,6 +242,7 @@ class MainActivity : AppCompatActivity(), DisplayManager.DisplayListener {
             privilegePanelStatus?.text = privilegeStatusSummary()
             privilegePanelAction?.text = privilegePanelActionLabel()
             syncPairingNotification()
+            updatePhonePowerSaving()
             maybeShowAdbBridgeDialog()
         }
     }
@@ -233,6 +252,7 @@ class MainActivity : AppCompatActivity(), DisplayManager.DisplayListener {
                 val task = WorkspaceState.tasks.firstOrNull { it.id == target.taskId }
                 if (task == null || task.minimized) HostedTextInputSession.close(target.displayId)
             }
+            updatePhoneDisplayLabel()
             if (::workspaceNavigator.isInitialized) {
                 workspaceNavigator.submitWorkspace(
                     WorkspaceState.tasks,
@@ -272,7 +292,7 @@ class MainActivity : AppCompatActivity(), DisplayManager.DisplayListener {
         inputController = InputController { status ->
             runOnUiThread {
                 if (::inputDebugText.isInitialized) {
-                    inputDebugText.text = status
+                    updateInputHint(if (status.startsWith("Pair")) status else null)
                 }
             }
         }
@@ -375,6 +395,9 @@ class MainActivity : AppCompatActivity(), DisplayManager.DisplayListener {
     }
 
     override fun onDestroy() {
+        phonePowerSavingEnabled = false
+        updatePhonePowerSaving()
+        if (::phonePowerSavingLayout.isInitialized) phonePowerSavingLayout.cancelActiveGesture()
         if (::trackpad.isInitialized) trackpad.cancelActiveGesture()
         if (::inputController.isInitialized) inputController.cancelActiveButtons()
         if (::hostedKeyboardController.isInitialized) hostedKeyboardController.destroy()
@@ -436,6 +459,8 @@ class MainActivity : AppCompatActivity(), DisplayManager.DisplayListener {
 
     override fun onPause() {
         activityResumed = false
+        updatePhonePowerSaving()
+        if (::phonePowerSavingLayout.isInitialized) phonePowerSavingLayout.cancelActiveGesture()
         if (::connectionText.isInitialized) {
             window.decorView.removeCallbacks(workspaceGuard)
             window.decorView.removeCallbacks(phoneDisplayRepair)
@@ -463,6 +488,12 @@ class MainActivity : AppCompatActivity(), DisplayManager.DisplayListener {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        if (gyroSelected) {
+            endGyroContact(restoreAim = false)
+            gyroPointer.invalidateCenter()
+            WorkspaceCursor.hide()
+            updatePhonePowerSaving()
+        }
         syncPhoneHostedAppConfiguration()
     }
 
@@ -489,15 +520,20 @@ class MainActivity : AppCompatActivity(), DisplayManager.DisplayListener {
         val previousDisplayId = externalDisplay?.displayId
         externalDisplay = BeastActivity.findExternalDisplay(this)
         if (previousDisplayId != externalDisplay?.displayId) {
-            // Release the old stream before InputController swaps its target display.
+            gyroSelected = false
+            // Release both surfaces before InputController swaps its target display.
             trackpad.cancelActiveGesture()
+            phonePowerSavingLayout.cancelActiveGesture()
             HostedTextInputSession.close()
         }
 
         val display = externalDisplay
+        // A disconnected or disabled workspace must leave a usable phone.
+        if (display == null || !DesktopShellSettings.autoStart(this)) phonePowerSavingEnabled = false
+        updatePhonePowerSaving()
 
         if (!DesktopShellSettings.autoStart(this)) {
-            connectionText.text = if (display == null) "system: no display" else "system: external display"
+            updatePhoneDisplayLabel()
             trackpad.cancelActiveGesture()
             trackpad.isEnabled = false
             inputController.setDisplay(null)
@@ -505,7 +541,7 @@ class MainActivity : AppCompatActivity(), DisplayManager.DisplayListener {
         }
 
         if (display == null) {
-            connectionText.text = "beast:none"
+            updatePhoneDisplayLabel()
             trackpad.isEnabled = false
             inputController.setDisplay(null)
             launchedBeastDisplayId = null
@@ -531,12 +567,7 @@ class MainActivity : AppCompatActivity(), DisplayManager.DisplayListener {
                 PrivilegedService.clearDisplayOverrideSize(display.displayId)
             }
 
-            val shape = if (hardwareUltrawide) "uw" else "${mode.physicalWidth}"
-            connectionText.text = if (BuildConfig.VITURE_SDK_ENABLED) {
-                "beast:$shape"
-            } else {
-                "display:$shape"
-            }
+            updatePhoneDisplayLabel()
 
             trackpad.isEnabled = true
             restorePreferredBeastTiming(display)
@@ -626,15 +657,20 @@ class MainActivity : AppCompatActivity(), DisplayManager.DisplayListener {
                 dp(12) + maxOf(systemBars.bottom, ime.bottom) + dp(PHONE_GESTURE_GUARD_DP)
             )
 
+            val imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
+            if (systemImeVisible != imeVisible) {
+                systemImeVisible = imeVisible
+                updatePhonePowerSaving()
+            }
             insets
         }
 
         connectionText = TextView(this).apply {
-            text = "beast:none"
+            text = "No display connected"
             textSize = 12f
             gravity = Gravity.CENTER_VERTICAL or Gravity.END
             typeface = Typeface.MONOSPACE
-            setTextColor(InputSettings.theme.darkForeground)
+            setTextColor(InputSettings.theme.foreground)
             setPadding(dp(8), 0, 0, 0)
             setOnClickListener { showControllerSettings() }
         }
@@ -656,9 +692,24 @@ class MainActivity : AppCompatActivity(), DisplayManager.DisplayListener {
 
         status.addView(phoneLabel(), LinearLayout.LayoutParams(0, dp(38), 1f))
         status.addView(connectionText, LinearLayout.LayoutParams(0, dp(38), 1f))
+        powerSavingCommand = addCommand(status, "Dim") {
+            if (externalDisplay == null || PhoneView.active || !DesktopShellSettings.autoStart(this)) {
+                Toast.makeText(this, "Start an external workspace to use the black touchpad", Toast.LENGTH_SHORT).show()
+            } else {
+                gyroSelected = false
+                phonePowerSavingEnabled = !phonePowerSavingEnabled
+                if (phonePowerSavingEnabled) {
+                    Toast.makeText(this, "Black touchpad: touch with three fingers to exit. Typing lights the screen.", Toast.LENGTH_LONG).show()
+                }
+                updatePhonePowerSaving()
+            }
+        }.apply {
+            contentDescription = "Toggle phone power-saving touchpad"
+            layoutParams = LinearLayout.LayoutParams(dp(64), dp(42)).apply { marginStart = dp(6) }
+        }
 
         workspaceNavigator = WorkspaceNavigatorView(this).apply {
-            onTaskSelected = { taskId -> WorkspaceState.focus(taskId) }
+            onTaskSelected = { taskId -> WorkspaceState.focusForKeyboard(taskId) }
             submitWorkspace(
                 WorkspaceState.tasks, WorkspaceState.focusedTaskId,
             )
@@ -674,9 +725,10 @@ class MainActivity : AppCompatActivity(), DisplayManager.DisplayListener {
         }
 
         inputDebugText = TextView(this).apply {
-            text = privilegedStatusText()
-            visibility = View.VISIBLE
-            setTextColor(InputSettings.theme.darkForeground)
+            text = ""
+            visibility = View.GONE
+            setTextColor(InputSettings.theme.foreground)
+            setOnClickListener { showControllerSettings() }
             typeface = Typeface.MONOSPACE
             gravity = Gravity.CENTER
         }
@@ -687,13 +739,13 @@ class MainActivity : AppCompatActivity(), DisplayManager.DisplayListener {
             setPadding(0, dp(8), 0, dp(8))
         }
         // Open the same Omalauncher panes shown on the external workspace.
-        addCommand(controls, "apps") { ensureExternalWorkspace(workspaceAction = BeastActivity.ACTION_SHOW_APPS) }
-        addCommand(controls, "widgets") { ensureExternalWorkspace(workspaceAction = BeastActivity.ACTION_SHOW_WIDGETS) }
-        addCommand(controls, "disp") { showExternalDisplaySettings() }
-        addCommand(controls, "set") { showInputSettings() }
+        addCommand(controls, "Apps") { ensureExternalWorkspace(workspaceAction = BeastActivity.ACTION_SHOW_APPS) }
+        addCommand(controls, "Widgets") { ensureExternalWorkspace(workspaceAction = BeastActivity.ACTION_SHOW_WIDGETS) }
+        addCommand(controls, "Display") { showExternalDisplaySettings() }
+        addCommand(controls, "Settings") { showInputSettings() }
 
         beastSearchField = PhoneProxyEditText(this).apply {
-            hint = "Beast app search"
+            hint = "Search apps on display"
             isSingleLine = true
             typeface = Typeface.MONOSPACE
             textSize = 15f
@@ -798,19 +850,25 @@ class MainActivity : AppCompatActivity(), DisplayManager.DisplayListener {
             dp(48),
         ))
 
-        setContentView(root)
+        phonePowerSavingLayout = PhonePowerSavingLayout(
+            this, root, inputController::handleEvent,
+            onExit = {
+                phonePowerSavingEnabled = false
+                updatePhonePowerSaving()
+            },
+        )
+        setContentView(phonePowerSavingLayout)
         // The keyboard remains GONE until an exact hosted editor is verified, but keeping
         // its Compose tree prepared avoids a visible cold-composition pause on first use.
         root.post { embeddedKeyboardView.precompose() }
     }
 
-    private fun privilegedStatusText(): String = when {
-        PrivilegedService.bridgeTransport() == PrivilegedService.BridgeTransport.SHIZUKU -> "Shizuku connected · embedded keyboard available"
-        PrivilegedService.state != PrivilegedService.State.READY ->
-            privilegeStatusSummary()
-        PrivilegedService.bridgeTransport() == PrivilegedService.BridgeTransport.NONE ->
-            "Input bridge: Connecting…"
-        else -> "Input bridge: READY · ${PrivilegedService.bridgeTransport()} · embedded keyboard available"
+    private fun updateInputHint(message: String? = null) {
+        if (!::inputDebugText.isInitialized) return
+        val disconnected = externalDisplay != null && DesktopShellSettings.autoStart(this) && !PrivilegedService.isBridgeReady()
+        val hint = message ?: if (disconnected) "Input disconnected · Tap to connect" else null
+        inputDebugText.text = hint.orEmpty()
+        inputDebugText.visibility = if (hint == null) View.GONE else View.VISIBLE
     }
 
     private fun onHostedKeyboardStateChanged(
@@ -832,6 +890,182 @@ class MainActivity : AppCompatActivity(), DisplayManager.DisplayListener {
             HostedKeyboardSessionController.State.UNAVAILABLE ->
                 detail ?: "Keyboard unavailable"
         }
+        updatePhonePowerSaving()
+    }
+
+    /** App-local dimming only: KEEP_SCREEN_ON and external display state stay unchanged. */
+    private fun updatePhonePowerSaving() {
+        if (!::phonePowerSavingLayout.isInitialized) return
+        updateInputHint()
+        powerSavingCommand.text = if (phonePowerSavingEnabled) "Wake" else "Dim"
+        val typing = systemImeVisible || LauncherSearchSession.active || DesktopTextInputSession.active ||
+            (::embeddedKeyboardContainer.isInitialized && embeddedKeyboardContainer.visibility == View.VISIBLE)
+        val blackout = phonePowerSavingEnabled && activityResumed && externalDisplay != null &&
+            DesktopShellSettings.autoStart(this) && !PhoneView.active && !typing && phoneFocusLeaseTokens.isEmpty()
+        syncGyroControls(typing)
+        if (phoneBlackedOut == blackout) return
+        trackpad.cancelActiveGesture()
+        val bars = WindowCompat.getInsetsController(window, window.decorView)
+        if (blackout) {
+            brightnessBeforeBlackout = window.attributes.screenBrightness
+            val insets = ViewCompat.getRootWindowInsets(window.decorView)
+            visibleSystemBarsBeforeBlackout = 0
+            if (insets?.isVisible(WindowInsetsCompat.Type.statusBars()) != false) {
+                visibleSystemBarsBeforeBlackout = visibleSystemBarsBeforeBlackout or WindowInsetsCompat.Type.statusBars()
+            }
+            if (insets?.isVisible(WindowInsetsCompat.Type.navigationBars()) != false) {
+                visibleSystemBarsBeforeBlackout = visibleSystemBarsBeforeBlackout or WindowInsetsCompat.Type.navigationBars()
+            }
+            systemBarsBehaviorBeforeBlackout = bars.systemBarsBehavior
+            bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            bars.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            bars.systemBarsBehavior = systemBarsBehaviorBeforeBlackout
+            if (visibleSystemBarsBeforeBlackout != 0) bars.show(visibleSystemBarsBeforeBlackout)
+        }
+        phoneBlackedOut = blackout
+        phonePowerSavingLayout.setBlackedOut(blackout)
+        window.attributes = window.attributes.apply {
+            // Per-window brightness preserves the system setting and touch digitizer.
+            // OLED benefits from black pixels; LCD savings come from the backlight.
+            screenBrightness = if (blackout) WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_OFF else brightnessBeforeBlackout
+        }
+    }
+
+    @androidx.annotation.VisibleForTesting(otherwise = androidx.annotation.VisibleForTesting.NONE)
+    internal fun attachGyroControlsForTest() {
+        check(BuildConfig.DEBUG && !::gyroTapPad.isInitialized)
+        val gyroActions = LinearLayout(this).apply {
+            setPadding(0, dp(8), 0, dp(4))
+        }
+        trackpadModeCommand = addCommand(gyroActions, "Trackpad") { selectGyroMode(false) }.apply {
+            contentDescription = "Use trackpad"
+            layoutParams.height = dp(48)
+        }
+        gyroModeCommand = addCommand(gyroActions, "Laser pointer") { selectGyroMode(true) }.apply {
+            contentDescription = "Use laser pointer"
+            layoutParams.height = dp(48)
+        }
+        gyroRecenterCommand = addCommand(gyroActions, "Recenter") {
+            endGyroContact(restoreAim = false)
+            WorkspaceCursor.hide()
+            gyroPointer.recenter()
+            updatePhonePowerSaving()
+        }.apply {
+            contentDescription = "Recenter laser pointer"
+            layoutParams.height = dp(48)
+        }
+        gyroTapPad = TextView(this).apply {
+            text = "LASER POINTER\nAim the top of the phone, then tap here."
+            gravity = Gravity.CENTER
+            setTextColor(InputSettings.theme.brightForeground)
+            setBackgroundColor(InputSettings.theme.darkBackground)
+            contentDescription = "Tap to touch at the laser pointer"
+            isFocusable = true
+            setOnClickListener { if (gyroPointer.active) inputController.tapLaser() }
+            setOnTouchListener { view, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        if (gyroPointer.active && inputController.startLaserTouch(event.x, event.y, view.width)) {
+                            gyroFinger = event.getPointerId(0)
+                        }
+                    }
+                    MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP -> {
+                        val index = event.findPointerIndex(gyroFinger)
+                        if (index >= 0) inputController.updateLaserTouch(event.getX(index), event.getY(index), event.actionMasked)
+                        if (event.actionMasked == MotionEvent.ACTION_UP) gyroFinger = MotionEvent.INVALID_POINTER_ID
+                    }
+                    // This checkpoint uses a native one-finger stream; do not turn a
+                    // second finger into another click or retarget an existing touch.
+                    MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> endGyroContact()
+                }
+                true
+            }
+            visibility = View.GONE
+        }
+        val insertAt = phoneRoot.indexOfChild(trackpad) + 1
+        phoneRoot.addView(gyroTapPad, insertAt, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        phoneRoot.addView(gyroActions, insertAt + 1)
+        gyroRecenterCommand.visibility = View.GONE
+    }
+
+    private fun syncGyroControls(typing: Boolean) {
+        if (!::gyroTapPad.isInitialized) return
+        val enabled = gyroSelected && activityResumed && externalDisplay != null &&
+            DesktopShellSettings.autoStart(this) && !PhoneView.active && !typing && !phonePowerSavingEnabled
+        val previous = gyroPointer.active
+        val active = gyroPointer.setActive(enabled)
+        if (active != previous) {
+            if (!active) endGyroContact(restoreAim = false)
+            WorkspaceCursor.setLaser(active)
+        }
+        if (gyroSelected && enabled && !active) gyroSelected = false
+        trackpadModeCommand.isSelected = !gyroSelected
+        gyroModeCommand.isSelected = gyroSelected
+        styleInputModes()
+        gyroRecenterCommand.visibility = if (gyroSelected) View.VISIBLE else View.INVISIBLE
+        gyroRecenterCommand.isEnabled = active
+        gyroTapPad.visibility = if (gyroSelected) View.VISIBLE else View.GONE
+        val bridgeReady = PrivilegedService.isBridgeReady()
+        gyroTapPad.isEnabled = active && gyroPointer.ready && bridgeReady
+        gyroTapPad.text = when {
+            !active -> "LASER PAUSED\nFinish typing or return to PhoneUI."
+            !bridgeReady -> "LASER POINTER\nOpen the display status to connect input."
+            gyroPointer.needsCenter -> "LASER POINTER\nAim at the center and tap Recenter."
+            !gyroPointer.ready -> "LASER POINTER\nAim the top edge toward the display."
+            else -> "LASER POINTER\nAim the top edge, then tap or drag here."
+        }
+        trackpad.visibility = if (gyroSelected) View.GONE else View.VISIBLE
+    }
+
+    private fun selectGyroMode(enable: Boolean) {
+        if (enable == gyroSelected) return
+        if (enable && !gyroPointer.available) {
+            Toast.makeText(this, "No rotation sensor available", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (enable && (externalDisplay == null || !DesktopShellSettings.autoStart(this) || PhoneView.active)) {
+            Toast.makeText(this, "Connect an external desktop to use the laser pointer", Toast.LENGTH_SHORT).show()
+            return
+        }
+        trackpad.cancelActiveGesture()
+        inputController.cancelActiveButtons()
+        gyroSelected = enable
+        if (enable) phonePowerSavingEnabled = false
+        updatePhonePowerSaving()
+        if (gyroSelected) {
+            gyroPointer.recenter()
+            updatePhonePowerSaving()
+        }
+    }
+
+    private fun styleInputModes() {
+        if (!::trackpadModeCommand.isInitialized) return
+        trackpadModeCommand.text = if (trackpadModeCommand.isSelected) "✓ Trackpad" else "Trackpad"
+        gyroModeCommand.text = if (gyroModeCommand.isSelected) "✓ Laser pointer" else "Laser pointer"
+        for (control in listOf(trackpadModeCommand, gyroModeCommand)) {
+            val color = if (control.isSelected) InputSettings.accentColor else InputSettings.theme.foreground
+            control.setTextColor(color)
+            control.background = outlinedBackground(if (control.isSelected) InputSettings.accentOutlineColor() else InputSettings.theme.muted)
+        }
+    }
+
+    private fun updatePhoneDisplayLabel() {
+        if (!::connectionText.isInitialized) return
+        val display = externalDisplay
+        connectionText.text = when {
+            display == null -> "No display connected"
+            !DesktopShellSettings.autoStart(this) -> "External desktop off"
+            else -> {
+                val target = if (display.name.contains("VITURE", true)) "Glasses" else "External display"
+                "$target\nWorkspace ${WorkspaceState.activeWorkspace}"
+            }
+        }
+    }
+
+    private fun endGyroContact(restoreAim: Boolean = true) {
+        gyroFinger = MotionEvent.INVALID_POINTER_ID
+        inputController.cancelLaserTouch(restoreAim)
     }
 
     private fun phoneLabel() = TextView(this).apply {
@@ -847,8 +1081,13 @@ class MainActivity : AppCompatActivity(), DisplayManager.DisplayListener {
         if (!::phoneRoot.isInitialized) return
         val palette = InputSettings.theme
         phoneRoot.setBackgroundColor(palette.background)
-        if (::connectionText.isInitialized) connectionText.setTextColor(palette.darkForeground)
-        if (::inputDebugText.isInitialized) inputDebugText.setTextColor(palette.darkForeground)
+        phoneRoot.post(::styleInputModes)
+        if (::gyroTapPad.isInitialized) {
+            gyroTapPad.setTextColor(palette.brightForeground)
+            gyroTapPad.setBackgroundColor(palette.darkBackground)
+        }
+        if (::connectionText.isInitialized) connectionText.setTextColor(palette.foreground)
+        if (::inputDebugText.isInitialized) inputDebugText.setTextColor(palette.foreground)
         if (::embeddedKeyboardStatus.isInitialized) embeddedKeyboardStatus.setTextColor(palette.darkForeground)
         if (::beastSearchField.isInitialized) {
             beastSearchField.setTextColor(palette.brightForeground)
@@ -872,7 +1111,7 @@ class MainActivity : AppCompatActivity(), DisplayManager.DisplayListener {
         setBackgroundColor(InputSettings.theme.muted)
     }.also { it.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)) }
 
-    private fun addCommand(parent: LinearLayout, label: String, action: () -> Unit) {
+    private fun addCommand(parent: LinearLayout, label: String, action: () -> Unit): TextView {
         val command = TextView(this).apply {
             text = label
             gravity = Gravity.CENTER
@@ -887,6 +1126,7 @@ class MainActivity : AppCompatActivity(), DisplayManager.DisplayListener {
         parent.addView(command, LinearLayout.LayoutParams(0, dp(42), 1f).apply {
             setMargins(dp(3), 0, dp(3), 0)
         })
+        return command
     }
 
     private fun outlinedBackground(stroke: Int) = GradientDrawable().apply {
@@ -1311,6 +1551,7 @@ class MainActivity : AppCompatActivity(), DisplayManager.DisplayListener {
 
     /** Keeps Beast's query in PhoneUI without placing a modal window over the touchpad. */
     private fun syncBeastSearchField() {
+        updatePhonePowerSaving()
         if (!DesktopTextInputSession.active) {
             desktopInputProxy.stop()
             if (desktopInputProxy.hasFocus()) {
@@ -1410,6 +1651,7 @@ class MainActivity : AppCompatActivity(), DisplayManager.DisplayListener {
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
         }
+        updatePhonePowerSaving()
     }
 
     private fun leasePhoneWindowFocusForTaskTransaction() {

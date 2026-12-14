@@ -73,7 +73,7 @@ object AndroidTaskSynchronizer {
             if (expectedRequest != requestId) return@queryTaskSnapshots
             inFlight = false
             if (raw == null || expectedGeneration != PrivilegedService.helperGeneration || !PrivilegedService.isBridgeReady()) return@queryTaskSnapshots
-            val snapshots = raw.asSequence()
+            val snapshots = raw.snapshots.asSequence()
                 .filter { isOmalauncherDesktopTask(it) || (it.packageName != appContext.packageName && it.packageName !in homePackages) }
                 .filterNot(PrivilegedService.TaskSnapshot::excluded)
                 .filter(PrivilegedService.TaskSnapshot::isAvailable)
@@ -87,6 +87,7 @@ object AndroidTaskSynchronizer {
                 snapshots,
                 initialImportMinimized = InputSettings.startOpenAppsMinimized,
                 initial = firstSnapshot,
+                running = raw.running,
             )
             applyLabels(snapshots)
             firstSnapshot = false
@@ -121,14 +122,14 @@ object AndroidTaskSynchronizer {
         }
     }
 
-    fun closeTask(task: BeastTask, callback: (Boolean) -> Unit) {
+    fun closeTask(task: BeastTask, hostedOnly: Boolean = false, callback: (Boolean) -> Unit) {
         val taskId = task.androidTaskId
         if (taskId == null) {
             WorkspaceState.removeClosed(task.id)
             callback(true)
             return
         }
-        PrivilegedService.removeTaskAsync(taskId) { removed ->
+        val complete: (Boolean) -> Unit = { removed ->
             if (removed) {
                 WorkspaceState.removeClosed(task.id)
                 requestImmediate()
@@ -137,5 +138,7 @@ object AndroidTaskSynchronizer {
             }
             callback(removed)
         }
+        if (hostedOnly) PrivilegedService.removeHostedTaskAsync(taskId, task.androidDisplayId, complete)
+        else PrivilegedService.removeTaskAsync(taskId, complete)
     }
 }

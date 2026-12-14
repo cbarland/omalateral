@@ -72,7 +72,7 @@ class DesktopChromeAndroidTest {
                 card.setFullscreen(true)
                 assertEquals(View.GONE, resizeHandle.visibility)
                 val exit = field<TextView>(card, "fullscreenExit")
-                assertEquals("EXIT  P", exit.text.toString())
+                assertEquals("Exit fullscreen", exit.text.toString())
                 assertEquals(View.VISIBLE, exit.visibility)
                 assertEquals(View.GONE, chrome.visibility)
                 var restored = false
@@ -142,7 +142,7 @@ class DesktopChromeAndroidTest {
             onMain {
                 val layer = field<ViewGroup>(activity, "fullscreenLayer")
                 assertTrue(layer.isShown)
-                checkNotNull(find(layer, "EXIT  P")).performClick()
+                checkNotNull(find(layer, "Exit fullscreen")).performClick()
                 assertEquals(PresentationMode.PHONE, fixture!!.mode)
             }
             Thread.sleep(BeastControlDebouncer.DEBOUNCE_MS + 100)
@@ -206,7 +206,7 @@ class DesktopChromeAndroidTest {
             capture(activity, "android-tablet-width")
             onMain { WorkspaceState.setMode(task!!.id, PresentationMode.FULLSCREEN) }
             Thread.sleep(600)
-            onMain { checkNotNull(find(field(activity, "fullscreenLayer"), "EXIT  T")).performClick() }
+            onMain { checkNotNull(find(field(activity, "fullscreenLayer"), "Exit fullscreen")).performClick() }
             await("Returns to tablet") { task!!.mode == PresentationMode.TABLET }
             onMain { WorkspaceState.minimize(task!!.id) }
             Thread.sleep(400)

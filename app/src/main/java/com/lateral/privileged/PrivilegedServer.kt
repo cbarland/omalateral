@@ -1121,6 +1121,32 @@ class PrivilegedServer() : IPrivilegedService.Stub() {
         }
     }
 
+    override fun focusHostedTaskForKeyboard(taskId: Int, displayId: Int): Boolean {
+        if (destroying.get() || taskId <= 0 || displayId <= Display.DEFAULT_DISPLAY ||
+            !virtualDisplays.containsKey(displayId) || protectedOutput(displayId) != null ||
+            !isTaskOnHostedDisplay(taskId, displayId)
+        ) {
+            Log.d("HostedKeyboardFocus", "Rejected task=$taskId display=$displayId")
+            return false
+        }
+        // This focuses an existing task. Never relaunch/reparent it or change display policy.
+        return runCatching {
+            val process = ProcessBuilder("am", "task", "focus", taskId.toString())
+                .redirectErrorStream(true).start()
+            try {
+                if (!process.waitFor(750, java.util.concurrent.TimeUnit.MILLISECONDS)) return false
+                val accepted = process.exitValue() == 0 && isTaskOnHostedDisplay(taskId, displayId)
+                Log.d("HostedKeyboardFocus", "Completed task=$taskId display=$displayId accepted=$accepted")
+                accepted
+            } finally {
+                if (process.isAlive) process.destroy()
+            }
+        }.onFailure { Log.w(TAG, "Could not focus the selected hosted task", it) }.getOrDefault(false)
+    }
+
+    private fun isTaskOnHostedDisplay(taskId: Int, displayId: Int): Boolean =
+        observedTasks().any { it.taskId == taskId && it.displayId == displayId }
+
     override fun clickTouch(displayId: Int, x: Int, y: Int) {
         injectTouchClick(displayId, x, y)
     }
@@ -1168,7 +1194,10 @@ class PrivilegedServer() : IPrivilegedService.Stub() {
      * routed through `InputManager.injectInputEvent` so the event lands on an
      * out-of-process VirtualDisplay.
      */
-    override fun injectScroll(displayId: Int, x: Int, y: Int, vScroll: Float) {
+    override fun injectScroll(displayId: Int, x: Int, y: Int, vScroll: Float) =
+        injectScrollAxes(displayId, x, y, vScroll, 0f)
+
+    override fun injectScrollAxes(displayId: Int, x: Int, y: Int, vScroll: Float, hScroll: Float) {
         try {
             val native = protectedOutput(displayId)
             val route = native?.route(displayId, x.toFloat(), y.toFloat(), false)
@@ -1189,6 +1218,7 @@ class PrivilegedServer() : IPrivilegedService.Stub() {
                     this.x = route?.x ?: x.toFloat()
                     this.y = route?.y ?: y.toFloat()
                     setAxisValue(MotionEvent.AXIS_VSCROLL, vScroll)
+                    setAxisValue(MotionEvent.AXIS_HSCROLL, hScroll)
                 },
             )
             val event = MotionEvent.obtain(
@@ -1234,9 +1264,15 @@ class PrivilegedServer() : IPrivilegedService.Stub() {
         val slice = recentMethod.invoke(service, 100, 0, 0)
         val recents = slice.javaClass.getMethod("getList").invoke(slice) as? List<*>
             ?: emptyList<Any>()
-        val running = readRunningTasks(service).associateBy { taskField(it, "taskId", "id").intValue(-1) }
-        recents.mapIndexedNotNull { rank, info -> encodeTaskSnapshot(info, running, rank) }
-            .toTypedArray()
+        val running = readRunningTasksOrNull(service)?.associateBy { taskField(it, "taskId", "id").intValue(-1) }
+        val snapshots = recents.mapIndexedNotNull { rank, info -> encodeTaskSnapshot(info, running.orEmpty(), rank) }
+        // This is positive inventory evidence only when the query was available, complete,
+        // and every row carried both identifiers. Old clients ignore the separate header.
+        val inventory = running?.takeIf { it.size < TASK_SNAPSHOT_LIMIT && -1 !in it }
+            ?.values?.map { taskField(it, "displayId").intValue(-1) }
+            ?.takeIf { -1 !in it }
+        if (inventory == null) snapshots.toTypedArray() else
+            (listOf("!running-v1\t${checkNotNull(running).keys.joinToString(",")}\t${inventory.toSet().joinToString(",")}") + snapshots).toTypedArray()
     }.onFailure { Log.e(TAG, "getTaskSnapshots failed", it) }.getOrElse {
         arrayOf("!error\t${it.javaClass.simpleName}")
     }
@@ -1250,18 +1286,22 @@ class PrivilegedServer() : IPrivilegedService.Stub() {
         return true
     }
 
-    private fun readRunningTasks(service: Any): List<Any> {
+    private fun readRunningTasks(service: Any): List<Any> = readRunningTasksOrNull(service).orEmpty()
+
+    private val TASK_SNAPSHOT_LIMIT = 100
+
+    private fun readRunningTasksOrNull(service: Any): List<Any>? {
         val method = service.javaClass.methods.firstOrNull { it.name == "getTasks" }
-            ?: return emptyList()
+            ?: return null
         val args = method.parameterTypes.mapIndexed { index, type ->
             when (type) {
-                Int::class.javaPrimitiveType -> if (index == 0) 100 else -1
+                Int::class.javaPrimitiveType -> if (index == 0) TASK_SNAPSHOT_LIMIT else -1
                 Boolean::class.javaPrimitiveType -> false
                 else -> null
             }
         }.toTypedArray()
         @Suppress("UNCHECKED_CAST")
-        return (method.invoke(service, *args) as? List<Any>).orEmpty()
+        return method.invoke(service, *args) as? List<Any>
     }
 
     private fun taskOnDisplay(displayId: Int): Int? = runCatching {
@@ -1397,6 +1437,13 @@ class PrivilegedServer() : IPrivilegedService.Stub() {
         if (restored) schedulePhoneFocusLease(phoneTaskId)
         Log.i(TAG, "phone focus repair top=Home phone=$phoneTaskId restored=$restored")
         return restored
+    }
+
+    override fun removeHostedTask(taskId: Int, displayId: Int): Boolean {
+        if (destroying.get() || taskId <= 0 || displayId <= Display.DEFAULT_DISPLAY ||
+            !virtualDisplays.containsKey(displayId) || !isTaskOnHostedDisplay(taskId, displayId)
+        ) return false
+        return removeTask(taskId)
     }
 
     override fun removeTask(taskId: Int): Boolean = runCatching {
